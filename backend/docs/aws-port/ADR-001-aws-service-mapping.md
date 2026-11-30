@@ -3637,36 +3637,85 @@ return when it does: the cascade's tombstone (step 2), the rollback's
 anything is listed or deleted, so the purge fails as any purge step fails
 and is retried by its owner.
 
+Each ledger `prefix` is recorded with its trailing `/`
+(`chunks/{uid}/{cid}/`, `{uid}/`), so a recorded `…/{cid}/` never matches a
+sibling id that merely starts with the same characters.
+
 **Late-object reaper.** Every `omi-*` bucket sends
 `s3:ObjectCreated:*` notifications to the SQS queue
 `omi-s3-object-created` (SSE-SQS, 14-day retention, redrive to
 `omi-s3-object-created-dlq` after 5 receives). A long-poll consumer in the
 backend task, started beside the finalization dispatcher, handles each
-event: it takes every `/`-delimited ancestor of the event's key, reads their
-ledger ids in one BatchGet keyed by path, and when any is recorded deletes
-that object version through the adapter (DeleteObject by key and the event's
-`versionId`, which is `null` with versioning off, under the per-key lock).
-It then deletes the message. A key under no recorded prefix is left alone. A
-failure leaves the message for redelivery.
+record of each event as S3 shapes it
+([event message structure](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html)):
 
-This needs no time bound on S3. Let L be the moment a purge's listing
-starts; its ledger row committed before L. A write that S3 completes before
-L is in the listing, and the purge deletes it. A write that completes after L
-produces its notification after that, so the consumer reads the ledger after
-the row committed and deletes it. Either way the object is erased, whenever
-S3 completes it. The purge's own success (a cascade 204, a merge job's
-`rolled_back`, a finished wipe) still means "nothing remains that S3 had
-completed when the listing ran"; the ledger and the reaper own the rest.
+1. It decodes `s3.object.key` with `urllib.parse.unquote_plus` before any
+   match. S3 sends the key form-encoded, so `a b` arrives as `a+b` and a
+   literal `+` as `%2B`; matching the raw string would miss any key with
+   either.
+2. It takes every ancestor of the decoded key that ends in `/`, reads their
+   ledger ids in one BatchGet keyed by path, and when any is recorded
+   deletes the object through the adapter under the per-key lock. With
+   versioning off S3 sends `versionId` as `null` or omits it, so the
+   consumer sends DeleteObject by key alone when `versionId` is absent or
+   null, and by key and `VersionId` otherwise.
+3. It then deletes the message. A key under no recorded prefix is left
+   alone. A failure leaves the message for redelivery.
 
-Two backstops cover a consumer that is down. The DLQ alarms on any message,
-and the reconciler's 60 s tick sweeps, once a day, every ledger prefix
-recorded in the last 30 days, which covers a consumer outage longer than
-the queue's 14-day retention for a write that completed in that time. The
-sweep's own deletes go through the same lock. An object that S3 completes
-more than 30 days after its prefix was erased and whose notification is
-lost is outside this design; AWS designs S3 event notifications to be
-delivered at least once
-([event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html)).
+This needs no time bound on S3 while notifications arrive. Let L be the
+moment a purge's listing starts; its ledger row committed before L. A write
+that S3 completes before L is in the listing, and the purge deletes it. A
+write that completes after L produces its notification after that, so the
+consumer reads the ledger after the row committed and deletes it. The
+purge's own success (a cascade 204, a merge job's `rolled_back`, a finished
+wipe) still means "nothing remains that S3 had completed when the listing
+ran"; the ledger, the reaper and the sweep below own the rest.
+
+**Rotating ledger sweep: no age cutoff.** A notification can still be lost:
+the task can miss it, or SQS can expire it after 14 days while the consumer
+is down
+([SQS message quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)),
+and the DLQ alarm reports a message but cannot bring back one that was
+never delivered or has expired. The ledger rows never expire, so the sweep
+must not either. It visits every ledger row, whatever its `recorded_at`, in
+a rotation that never ends:
+
+- State lives in one document, `conversation_recovery_state/s3_erased_prefix_sweep`,
+  beside the existing sweep cursors
+  (`STALE_PROCESSING_SWEEP_STATE_COLLECTION`,
+  `conversation_finalization_jobs.py:2817`): `resume_after_id` (the last
+  ledger id visited), `list_token` (`{id, bucket, key_marker,
+  version_id_marker}` for a listing cut short), `cycle_started_at`,
+  `last_cycle_completed_at` and `row_count`.
+- On each reconciler tick (60 s) the sweep reads the next K ledger rows in
+  document-id order after `resume_after_id`. Ids are
+  `sha256(bucket + '/' + prefix)`, so new rows land at random positions; a
+  row inserted behind the cursor is reached in the next cycle. When the
+  query returns fewer than K rows the cursor wraps to the start, the cycle
+  ends, and `last_cycle_completed_at` and `row_count` (one `count()`
+  aggregation per cycle) are written.
+- K is `max(1, ceil(row_count / 10080))`, so one cycle takes at most 10080
+  ticks, 7 days. For each row the sweep pages ListObjectVersions over the
+  prefix and deletes every version through the adapter's per-key lock,
+  exactly as the purge's own listing does. A tick sends at most 20 list
+  pages in total. A listing that needs more saves `list_token` and resumes
+  there on the next tick before taking new rows, so one large prefix delays
+  the rotation but never makes it skip a row.
+- A cycle that has not completed 8 days after `cycle_started_at` logs a
+  warning on each tick, because the bound below then no longer holds.
+
+So every object version that S3 ever completes under a recorded prefix is
+deleted within one cycle (7 days) of becoming listable, whether or not its
+notification arrived, however long after the erasure S3 completes it, and
+including after an account wipe, whose `{uid}/` rows are kept. ListObjectVersions
+is strongly consistent, so a completed version is in the next listing. The
+sweep needs no lifecycle rule; none of the retention rules in "Hosting"
+expire `chunks/` or `raw-live/`, and none is needed for erasure. Cost: about
+`row_count / 7` list requests a day plus one per extra page; at 10 000 rows,
+years of use at one user, that is roughly 1 430 requests a day.
+
+The sweep's deletes and the reaper's go through the same lock, so they
+never race each other's generation checks.
 
 This is not the SQS that "Durable finalization" rejects. There the producer
 is the task itself, so the durable job rows record every unit of work and a
@@ -3686,6 +3735,13 @@ Rejected alternatives:
   account purges, which have the same exposure, would gain nothing.
 - A Lambda subscriber. It adds a second compute surface and IAM role for a
   check the task already makes through the adapter's lock.
+- A sweep bounded by row age, such as the last 30 days. A write's outcome
+  has no time bound, so an older row can still receive a late object whose
+  notification was lost or expired, and nothing would ever list it.
+- A daily S3 Inventory report joined against the ledger. It needs a report
+  bucket and a second reader, and it lists every object in every bucket to
+  find the rare one under an erased prefix, where the rotation lists only
+  the erased prefixes.
 
 **Tests** (the storage card), against moto S3 and SQS with a scripted stub in
 front of S3, ordered with latches, no load: (a) an `archive_capture_bytes`
@@ -3696,7 +3752,27 @@ The same with an owner-gated PutObject in flight across an account wipe's
 `{uid}/` purge. (c) Every ledgered purge commits its row before its first
 listing (write log), and a failed row `create` deletes nothing. (d) The
 consumer's BatchGet is keyed by path against a stub that answers in reverse
-order. The merge rollback case is under "Cascade conversation delete".
+order. (e) Events are fixtures in the documented S3 shape, one per
+record list, not hand-built dicts with a decoded key: a key containing a
+space (sent as `+`) and one containing a literal `+` (sent as `%2B`) under a
+recorded prefix are both deleted, and a consumer that matches the raw key
+fails the case; one event omits `versionId`, one sends it as `null`, and
+both delete by key alone. (f) Aged ledger, lost notification: a ledger row
+with `recorded_at` 400 days ago; the stub materializes a held object under
+its prefix and its event is dropped. In a second run the event is delivered
+but the queue is purged before the consumer starts, standing in for a
+message SQS expired. In both, the object is deleted by the sweep within one
+cycle, and a listing of the prefix, versions included, is then empty. (g)
+Unrelated-prefix controls, in the same runs: an object under a live
+conversation's `chunks/{uid}/{cid}/`, and one under
+`chunks/{uid}/{cid}0/` beside a recorded `chunks/{uid}/{cid}/`, both
+survive every sweep and every event. (h) Rotation, with K forced to 1 and
+three rows: three ticks visit each row once and the fourth wraps; a row
+inserted behind the cursor is visited in the next cycle; a prefix whose
+version listing needs more pages than one tick's budget resumes from
+`list_token` and the other two rows are still visited in the same cycle. A
+sweep that filters rows by `recorded_at` fails (f). The merge rollback case
+is under "Cascade conversation delete".
 
 #### Owner write fence and owner purge
 
@@ -3976,6 +4052,21 @@ outlive it. The record is finished only by a cleanup attempt in which every
 step succeeded. The merge job applies this to its sources ("Row gone" in
 "Sibling paths that reuse the chain") and to its rollback target ("Merge
 rollback").
+
+Two more rules follow from the same idea. First, ownership of a record is
+enforced where its writes land, not at the routes the design happens to
+list: a route census misses writers that take ids from a body, a list or a
+sweep. The merge target's fence is therefore in the adapter's `commit`
+("Merge rollback", "a conversation write fence in the adapter"), with
+route-level checks kept only for a clean status code. Second, work moved
+past an irreversible step needs a durable record of what is still owed,
+written in that step's own commit and settled before anything that assumes
+it is done. The merge seal records `target_processing='pending'`, and no
+source is deleted until a run settles it ("the seal records a processing
+obligation"). A recovery that owes an obligation without an end date, such
+as erasing whatever S3 later completes under an erased prefix, keeps a
+recovery without an end date: the rotating ledger sweep visits every row
+whatever its age ("S3 writes whose outcome is unknown").
 
 The chain keeps upstream's cleanup steps even where the port disables the
 provider that feeds them. Disabling a route or a writer does not disable the
@@ -4276,8 +4367,11 @@ collections, and `key` on `lake_upload_candidates`.
 
   Any failure from step 1 or 2 raises out of the job, which then answers
   `recovery_pending`, not `completed`, and `dispatch_merge_completed` does
-  not run. `reconcile` answers `cleanup_requeued`, and `resume_source_cleanup`
-  (`merge_conversations_job.py:105-123`) walks `job['conversation_ids']`:
+  not run. `reconcile` answers `cleanup_requeued`, and the resumed run's
+  `continue_sealed_merge` first settles the seal's processing obligation
+  ("Merge rollback") and then runs the source loop of
+  `resume_source_cleanup` (`merge_conversations_job.py:105-123`), which
+  walks `job['conversation_ids']`:
 
   - Row present: it checks the `merge_job_id` and
     `transcript_corrections_moved_to` binding, as upstream does, and replays
@@ -4353,7 +4447,8 @@ collections, and `key` on `lake_upload_candidates`.
        S3 may still complete that copy later. The rollback therefore records
        the target's prefixes in the erased-prefix ledger before it lists
        them, and the late-object reaper deletes any object that lands under
-       them afterwards ("S3 writes whose outcome is unknown");
+       them afterwards, or the rotating ledger sweep does if its
+       notification is lost ("S3 writes whose outcome is unknown");
      - the provisional row (385) and its photos (401,
        `store_conversation_photos`, already one transaction) become one
        transaction. Its read phase reads the job document and checks
@@ -4384,9 +4479,8 @@ collections, and `key` on `lake_upload_candidates`.
 
        **Port change: step 8 runs after the seal.** The worker calls
        `transfer` (the seal) directly after the provisional row and photo
-       transaction, and runs step 8, unchanged, only once `transfer` has
-       returned. The held created webhooks, the source loop and
-       `dispatch_merge_completed` follow, in upstream's order. `transfer`
+       transaction, and step 8 runs only once `transfer` has returned,
+       inside the sealed continuation below. `transfer`
        does not depend on step 8: it reads the target's transcript, which
        step 8 does not rewrite, and the placements computed at step 2. A
        sealed job is never rolled back (`begin_recovery` sends it to
@@ -4394,17 +4488,7 @@ collections, and `key` on `lake_upload_candidates`.
        processor effect, including the post-`completed` tail and any queued
        write, lands on a conversation the job keeps, and none can land
        under a rollback. The rollback helper loses its fresh-lease deferral
-       and reads no lease. After the seal the processor's durable owner is
-       the one every processing row has: a worker that dies mid-step-8
-       leaves the target `processing`, and the crash-orphan sweep
-       (`get_stale_processing_orphan_candidates`,
-       `conversation_finalization_jobs.py:2700`;
-       `complete_orphan_conversation`,
-       `conversation_processing_recovery.py:184`) settles it as it settles
-       any crashed processor, while `resume_cleanup` finishes the sources.
-       A renewal failure there is upstream's exposure for every processing
-       row and cannot strand erased data, because nothing of the target is
-       being erased. Step 8 now sees the moved correction overlay on the
+       and reads no lease. Step 8 now sees the moved correction overlay on the
        target. That is the state of any reprocess of a corrected
        conversation: the persist payload (`_normal_persist_payload`,
        `process_conversation.py:2363-2392`) is the `Conversation` model,
@@ -4415,30 +4499,216 @@ collections, and `key` on `lake_upload_candidates`.
        the moved anchors stay valid. `enqueue_conversation_artifact_build`
        (389-397) stays before the seal and is not called, because
        `AUDIO_MERGE_DISPATCH_MODE` is unset (`utils/cloud_tasks.py:162-163`).
+
+       **Port change: the seal records a processing obligation, and every
+       sealed run settles it before any source is deleted.** Upstream ran
+       step 8 before the seal, so a sealed job never owed it. In the port
+       the seal comes first, and a stop between the seal's commit
+       (`phase='source_cleanup'`) and step 8 would reach upstream's
+       `resume_source_cleanup` (`merge_conversations_job.py:105-123`, chosen
+       by `run` at 43-52), which deletes the sources and dispatches
+       completion without step 8. The crash-orphan sweep is not a
+       substitute. `_complete_orphan_conversation_txn` writes only
+       `status='completed'` and a deterministic title
+       (`conversation_processing_recovery.py:155-181`), with no summary,
+       memories or action items, and the sweep skips discarded rows
+       (`conversation_finalization_jobs.py:2782-2786`). A discarded target
+       is a real case: `validate_merge_compatibility` admits completed
+       discarded sources (`merge_conversations.py:185-194`), and
+       all-discarded sources give a discarded target (333). Upstream's
+       `lifecycle_service.complete` (`lifecycle.py:408-422`) cannot close
+       that target either: both of its claims go through
+       `_conversation_claim_matches`, which refuses a discarded row unless
+       `allow_discarded` is set (`database/conversations.py:3003-3009`), and
+       the `processing` claim does not set it. The app swaps the merged
+       conversation in for its sources only once it reads it as
+       `completed` (`conversation_provider.dart:2257-2263`), so a target
+       left in `processing` never replaces them.
+
+       1. Record. `seal()` writes, in the seal's own commit,
+          `target_processing='pending'` on the job document, and on the
+          target it replaces `merge_target_pending` with
+          `merge_processing_job=<job_id>`.
+       2. One continuation. `continue_sealed_merge(job)` (new, in
+          `merge_conversations_job.py`) is the only code that runs after the
+          seal. The worker calls it once `transfer` returns, and `run` calls
+          it for a job claimed in `source_cleanup`, where upstream calls
+          `resume_source_cleanup`. It runs, in order: settle processing
+          (step 3), the held created webhooks collected in this run, the
+          source loop of `resume_source_cleanup` with its port changes
+          ("Sibling paths that reuse the chain"), and
+          `dispatch_merge_completed`. While `target_processing` is
+          `pending` no source is deleted and no completion is sent.
+       3. Settle processing. After a `checkpoint`, it reads the job and the
+          target and acts on what it finds:
+          - `target_processing` is not `pending`: nothing to do.
+          - The target is `processing` and its `processing_admitted_at` is
+            younger than `get_stale_processing_orphan_after()`
+            (`conversation_finalization_jobs.py:176`), so a processor is
+            renewing its admission (`lifecycle.py:511`): it raises
+            `MergeProcessingInFlight`, the run answers `recovery_pending`,
+            nothing is deleted, and the job comes due again. This stops one
+            live processor from being paid for twice. It is not an erasure
+            fence; nothing of the target is erased after the seal.
+          - The target is otherwise `processing`: no step 8 has committed a
+            result, and the processor's memory and action-item writes come
+            only after that commit (`process_conversation.py:2902-2959`,
+            3127-3150), so running it now duplicates nothing. It runs step
+            8 as upstream does, on the target as `conversations_db.get_conversation`
+            returns it with its photos: with `job['reprocess']`,
+            `process_conversation` under
+            `processing_admission_guard(rollback_on_failure=False)`, falling
+            back to `complete` on an exception; without it, `complete`.
+          - The target is `completed` or `failed`: a step 8 committed before
+            the stop, and it does not run again. The stopped worker's tail
+            after that commit (memory extraction, queued action items) may
+            be lost, which is upstream's exposure for every processor that
+            stops after its terminal commit. The transcript stays on the
+            target, so `POST /v1/conversations/{id}/reprocess` recovers it.
+
+          If the target is still `processing` after that (a discarded
+          target that `complete` refused, or a processor that returned
+          without a terminal commit), it closes it with the new
+          `lifecycle_service.complete_merge_target`, which claims
+          `processing` to `completed` with `allow_discarded=True`, as
+          `complete`'s `merging` claim already does, and so keeps a
+          discarded verdict. It then calls `record_fallback(component='other',
+          from_mode='conversation_merge', to_mode='complete_without_processing',
+          reason='other', outcome='degraded')`. Last, one settle transaction
+          reads the job (`owned` at its epoch) and the target, refuses
+          unless the target is `completed` or `failed`, and writes
+          `target_processing='settled'`, or `'degraded'` when either
+          fallback ran, with the lease renewal on the job, and deletes
+          `merge_processing_job` on the target. Any failure raises, the run
+          answers `recovery_pending`, and the next run settles again.
+       4. `finish` (`conversation_merge_jobs.py:182-194`) also refuses a job
+          whose `target_processing` is `pending`, so no path marks the job
+          `completed` while processing is owed.
+       5. The crash-orphan sweep yields to the obligation.
+          `get_stale_processing_orphan_candidates` and
+          `_complete_orphan_conversation_txn` skip a row whose
+          `merge_processing_job` names a job that is not terminal, read as
+          `_has_active_processing_job` reads `finalization_job_id`
+          (`conversation_processing_recovery.py:18`). Only a job that
+          dead-letters after five sealed attempts (`begin_recovery`,
+          `conversation_merge_jobs.py:216-226`, manual recovery, with its
+          fallback record) leaves the target to the sweep.
+
+       Created webhooks are held in memory, as upstream holds them, so a
+       stop after a step 8 that is not rerun sends none; upstream loses
+       them the same way on a stop after the seal.
      - other writers of the target id. `POST /v1/conversations/merge`
        returns `merged_conversation_id` before the worker runs
        (`routers/conversations.py:2696-2702`), so the app can address the
-       provisional row. The row transaction above writes it with
-       `merge_target_pending=<job_id>`, and `transfer`'s `seal()` deletes
-       that field on the target in the seal's own commit (it already read
-       the target in its read phase). Rollback never clears it; it deletes
-       the row. `_get_valid_conversation_by_id` (`routers/conversations.py:178`,
-       29 call sites in `routers/`) answers 409 for a row that carries the
-       field, and so do the transcript `record_change` and `set_undone`
-       (`database/review_transcript_changes.py:29`, 154), which read the row
-       inside their own transactions. A static test on the port tree lists
-       every route with a `conversation_id` path parameter and fails unless
-       it calls `_get_valid_conversation_by_id` or is on a reviewed list of
-       read-only routes, so a new writer cannot bypass the check. The
-       field changes only from present to absent at a seal, which is
-       irreversible, so a writer that read it absent read a sealed target,
-       and one that read it present writes nothing. Before the seal the only
-       writers of the id are therefore the fenced worker steps above.
+       provisional row, and every sweep over `conversations` can meet it.
+       A check at chosen route shapes misses writers that take ids from a
+       body or a query. The bulk move takes its ids from the body, does its
+       own deleted and locked checks (`routers/folders.py:201-223`), and
+       commits `folder_id`, `folder_user_set` and the folder counts in its
+       own batches (`database/folders.py:422-450`). The stale-processing
+       sweep finds the provisional row, which is `processing` with no
+       `finalization_job_id`, and fences only the job binding and the
+       admission stamp, so after `stale_after` it would terminalize and
+       title a target that a strict rollback is still retrying
+       (`conversation_processing_recovery.py:146-180`,
+       `conversation_finalization_jobs.py:2782-2796`). And
+       `collection_group('conversations')` queries run in a dozen other
+       modules. The port therefore enforces the boundary where every one of
+       these writes ends, the adapter's `commit`, and keeps the
+       route-level answers for a clean status code.
+
+       **Port change: a conversation write fence in the adapter.**
+
+       1. Fence document. `admit` (`conversation_merge_jobs.py:36-89`),
+          which mints `merge_target_id`, creates
+          `conversation_write_fences/{uid}:{merge_target_id}` in its own
+          commit, with `uid`, `conversation_id`, `job_id` and
+          `state='pending'`, so the fence exists before any write to the
+          target. `seal()` deletes it in the seal's commit.
+          `finish_recovery` sets `state='rolled_back'` in the commit that
+          dead-letters the job, after a cleanup attempt has emptied the
+          target. A `rolled_back` fence is never deleted; the id is never
+          minted again. Only these three functions write the collection,
+          and a static test fails on any other module that names it.
+       2. Check. For every write in a `commit` (create, set, update,
+          delete or transform; alone, in a batch or in a transaction) whose
+          document path is `users/{uid}/conversations/{cid}` or below it,
+          the adapter reads that fence row `FOR SHARE` in the commit's SQL
+          transaction. No row: the write goes ahead. `rolled_back`: the
+          commit fails. `pending`: the commit goes ahead only under the
+          job's authority (item 3), and otherwise fails. A failed check
+          raises `ConversationWriteFenced`, a `FailedPrecondition`, before
+          any write of that commit applies, and a handler in `main.py`
+          answers it with 409. Callers that catch `GoogleAPICallError` map
+          it as they map any precondition failure; whatever they answer,
+          nothing was written. Because the check is in `commit`, it covers
+          the bulk move's batches, the orphan sweep's transaction, a
+          `set(merge=True)` that would recreate a rolled-back row, a
+          subcollection write, and any writer added later. Reads are not
+          checked. Cost: one primary-key read per write at a conversation
+          path.
+       3. Authority. The three merge writers of a pending target run inside
+          `merge_target_authority(job_id, epoch, role)`, a context variable
+          the adapter reads: the row and photo transaction (`worker`),
+          `transfer`'s seal (`worker`) and `cleanup_failed_merge_target`
+          under recovery (`recovery`). The adapter accepts it only if, in
+          the same SQL transaction, the job document read `FOR SHARE` is
+          the fence's `job_id` and is, for `worker`, `owned` at `epoch`
+          (leased, that epoch, not `recovering`, lease unexpired by the
+          database clock), or, for `recovery`, at `phase='recovering'` and
+          `lease_epoch=epoch`. An old worker's authority dies with its
+          epoch, as its checkpoints do, and no route or sweep holds any.
+       4. Order. `FOR SHARE` on the fence row orders every checked commit
+          against the seal's delete and `finish_recovery`'s update, which
+          lock it for update. A write that commits before the seal met a
+          pending fence and so carried authority. One after the seal meets
+          no fence and is an ordinary write to a conversation the job
+          keeps. One after `rolled_back` is refused for good.
+       5. Clean answers at the owners, ahead of the fence:
+          - `_get_valid_conversation_by_id` (`routers/conversations.py:178`,
+            29 call sites in `routers/`) and the transcript `record_change`
+            and `set_undone` (`database/review_transcript_changes.py:29`,
+            154) answer 409 for a row that carries `merge_target_pending`.
+          - `bulk_move_conversations` answers 409 in its validation loop
+            (`routers/folders.py:215-220`) when any listed row carries
+            `merge_target_pending`, before any batch. The fence refuses the
+            move regardless. A target created between that loop and a
+            batch makes the fence refuse that batch; for a list over 450
+            ids an earlier batch may have committed, which is upstream's
+            outcome for any failed batch in that loop, and the refused one
+            writes nothing.
+          - The stale-processing sweep: `get_stale_processing_orphan_candidates`
+            skips a row that carries `merge_target_pending`, and
+            `_complete_orphan_conversation_txn` returns `False` for one, so
+            a pending target is never terminalized, titled or stamped by
+            the legacy migration. It belongs to the merge job: rollback
+            deletes it, or the seal hands it to the processing obligation.
+          - Any other sweep meets the fence as a refused row, which the
+            sweeps already count and skip (for example
+            `services/conversation_finalization.py:560-566`).
+       6. After the seal nothing changes: there is no fence row and no
+          `merge_target_pending`, and every writer behaves as upstream
+          does. Only the orphan sweep reads `merge_processing_job`.
+
+       S3 writes under the target's prefixes are not adapter commits; the
+       precache WAV in `merged/` is one. A write that the rollback's
+       listing sees is purged with it, and a later one is deleted by the
+       reaper or the rotating sweep, because the rollback records those
+       prefixes before it lists them ("S3 writes whose outcome is
+       unknown"). A record outside the conversation path that only names
+       the id, such as an action item created through its own route with
+       `conversation_id` in the body, holds what the client sent, not
+       merged content. The rollback's action-item query deletes one written
+       before it; one written later names an id that is fenced and never
+       becomes a conversation.
 
      So once recovery's commit is visible, no row or photo for the old epoch
-     can land after the purge that follows it, no processor effect for the
-     target can land at all before a seal, and a copy whose outcome is still
-     unknown is deleted by the reaper whenever S3 completes it.
+     can land after the purge that follows it, no other writer can write
+     under the target's path before a seal or at all after a rollback, no
+     processor effect for the target can land before a seal, every sealed
+     run settles step 8 before it deletes a source, and a copy whose
+     outcome is still unknown is deleted by the reaper or the sweep
+     whenever S3 completes it.
 - `erase_accepted_conversation` (`conversations.py:1544`): reached only when
   `accepts_conversation_deletes()` is true, so not in the port.
 - `routers/developer.py:2521-2530` repeats steps 2 and 8. The `developer`
@@ -4619,11 +4889,11 @@ adapter and moto S3:
     `ObjectCreated` event. The reaper deletes that version through the
     adapter, and a versioned listing of the prefix is empty. A second run
     kills the worker inside the copy instead of timing it out, with the same
-    result. A third run drops the event: the next daily ledger sweep
+    result. A third run drops the event: the rotating ledger sweep
     deletes the object. Controls: an `ObjectCreated` event under a prefix
     with no ledger row (a live conversation's `chunks/`) deletes nothing,
-    and with the reaper disabled the late object survives, so the test
-    fails without it. Upstream has no ledger and fails the first run.
+    and with the reaper and the sweep both disabled the late object
+    survives, so the test fails without them. Upstream has no ledger and fails the first run.
   - Processor after the seal, write-log order: with `reprocess`, the seal's
     `phase='source_cleanup'` commit and the deletion of the target's
     `merge_target_pending` precede the first write `process_conversation`
@@ -4640,13 +4910,64 @@ adapter and moto S3:
     heartbeat so its lease comes due. `begin_recovery` sends the sealed job
     to `resume_cleanup`, never to rollback: the target row stays, the
     released processor's memories and action items land on it and remain,
-    and the sources end deleted. No run purges any target prefix.
-  - Pre-seal client write: with the worker held between the row
-    transaction and `transfer`, `PATCH .../segments/text` and
-    `POST .../reprocess` on `merged_conversation_id` each answer 409 and
-    write nothing. Recovery rolls back; the same calls then answer 404. The
-    static route test passes on the port tree and fails on a fixture route
-    that takes `conversation_id` and writes without the shared lookup.
+    and the sources end deleted. No run purges any target prefix. In (c)
+    the resumed run finds the target `processing` with an admission the
+    test clock keeps fresh, answers `recovery_pending` and deletes nothing;
+    after the processor is released, the next run settles without a second
+    `process_conversation` call.
+  - Stop right after the seal, `reprocess=true`: the worker stops after the
+    seal commits and before `continue_sealed_merge` starts. The job holds
+    `target_processing='pending'` and the target `processing` with
+    `merge_processing_job`. With the admission stale, the stale-processing
+    sweep runs first and leaves the target alone (its job is not terminal).
+    `reconcile` answers `cleanup_requeued`; the resumed run calls
+    `process_conversation` once (spy), the target ends `completed` with a
+    generated summary, its memories and action items, the job records
+    `settled`, and only then are the sources deleted and
+    `dispatch_merge_completed` sent once. A write log shows the first
+    source delete after the settle commit. Upstream's
+    `resume_source_cleanup` fails this test: it deletes the sources and the
+    target keeps no summary.
+  - Stop around settlement: (a) after `process_conversation`'s `completed`
+    commit and before the settle transaction, the resumed run makes no
+    `process_conversation` call, records `settled` and deletes the sources;
+    (b) after the settle commit and before the first source delete, the
+    resumed run makes no call and deletes the sources; (c) with
+    `process_conversation` raising, upstream's fallback `complete` runs,
+    the job records `degraded`, one fallback record is emitted, and the
+    sources are deleted. In every case `finish` refuses while the job holds
+    `pending` (a direct call in the test returns `False`).
+  - All-discarded control: two completed discarded sources, run with and
+    without `reprocess`, each stopped right after the seal and resumed. The
+    target ends `completed` and still `discarded`, the job records
+    `settled` or `degraded`, and the stale-processing sweep never selects
+    it. With upstream's `complete` alone the target stays `processing`, so
+    the case fails without `complete_merge_target`.
+  - Pre-seal writes through other owners: with the worker held between the
+    row transaction and `transfer`:
+    - `PATCH .../segments/text` and `POST .../reprocess` on
+      `merged_conversation_id` each answer 409 and write nothing.
+    - `POST /v1/folders/{folder_id}/conversations/bulk-move` listing the
+      target and a normal conversation answers 409 and moves neither, and
+      neither `folder_id` nor any folder count changes. With the route's
+      validation loop bypassed, the adapter refuses the batch with
+      `ConversationWriteFenced` and the write log shows no applied write.
+    - The stale-processing sweep, with the target's admission older than
+      `stale_after` and a strict rollback failing its first `chunks/`
+      purge: no candidate is the target, `_complete_orphan_conversation_txn`
+      called on it directly returns `False`, and the row keeps
+      `status='processing'` and no title until the rollback deletes it.
+    - A raw `set(merge=True)`, a batch update and a `photos` subcollection
+      create at the target's path, made with no authority, each raise
+      `ConversationWriteFenced`. The same writes under `worker` authority
+      at a stale epoch, and under `recovery` authority before
+      `begin_recovery`, also raise.
+
+    Recovery rolls back; afterwards the same route calls answer 404 and
+    each raw write raises against the `rolled_back` fence. A control runs
+    the same writes after a successful seal: the bulk move answers 200 and
+    moves the target, the patch and reprocess succeed, and the sweep may
+    select the target once its obligation is settled.
   - Donor-of-source S3 failure: `ServiceUnavailable` on the sync donor's
     `chunks/` purge. The source's row is still present, recovery replays
     `delete_merged_source` for it, and the donor's prefix ends empty.
