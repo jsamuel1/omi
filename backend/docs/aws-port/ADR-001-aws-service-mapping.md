@@ -121,29 +121,47 @@ pattern. Keeping the SDK classes keeps the class-level patches working:
 `list_projection`, `firestore_write_probe` and `firestore_document_probe`.
 
 **Transaction order: every read before the first write.** Firestore's rule
-for a transaction is that all reads come before any write. The retained SDK
-does not check it on the client: `Transaction` buffers each staged write in
-`_write_pbs` and sends them only in `commit` (google-cloud-firestore 2.20.0,
-`firestore_v1/transaction.py:62-75`, 152-224), so a read after a staged write
-still reaches `batch_get_documents`. The adapter cannot see the order either,
-because it receives the writes only at commit. The repository pins the rule
-with `tests/unit/fixtures/strict_firestore_transaction.py`, whose
-`_assert_read_allowed` raises `ReadAfterWriteError` on a read after any
-staged write unless a test opts out with `allow_reads_after_writes=True`.
-Every transaction this ADR adds or changes is therefore written in two
+for a transaction is that all reads come before any write, and the retained
+SDK enforces it on the client. `Transaction` buffers each staged write in
+`_write_pbs` until `commit`, and every transactional read asks
+`_helpers.get_transaction_id(transaction)` for the id it sends, which raises
+`ReadAfterWriteError` when `_write_pbs` is not empty
+(google-cloud-firestore 2.20.0, `firestore_v1/_helpers.py:988-1015`). Document
+reads reach it through `Transaction.get_all`, which delegates to
+`Client.get_all` (`transaction.py:152-173`) and `BaseClient._prep_get_all`
+(`base_client.py:433-452`); query reads reach it through
+`BaseQuery._prep_stream` (`base_query.py:1058`). So a read after a staged write
+raises before any GAPIC call, and the adapter never receives it. What the SDK
+cannot catch is a transaction body that only ever runs against a permissive
+fake. Every transaction this ADR adds or changes is therefore written in two
 phases inside one `@firestore.transactional` attempt: a read phase that reads
 every document, query and descendant range the decision needs, then a write
 phase that only stages writes. A read the write phase depends on moves into
 the read phase, and a delete of a document that may be absent needs no read,
-because deleting an absent document is a no-op. Each such transaction gets a
-unit test against `StrictFirestoreTransaction` with the default
-`allow_reads_after_writes=False`, on a fixture with more than one item of
-each kind it reads (so an interleaved loop would fail on its second item),
-and a mutation control that moves one read after the first write and
-expects `ReadAfterWriteError`. The strict fixture runs one attempt
-(`_max_attempts = 1`), so the retry path is tested separately on the
-adapter: an injected `Aborted` on the first commit makes the decorator rerun
-the whole read phase, and the second attempt commits.
+because deleting an absent document is a no-op. The port's one non-SDK read,
+`transaction_descendants` ("Cascade conversation delete"), calls
+`_helpers.get_transaction_id(transaction)` itself for the id it binds to, so it
+inherits the same guard.
+
+Each such transaction gets a unit test that runs its body through the pinned
+SDK: a real `google.cloud.firestore_v1.Client` (anonymous credentials, a
+fixed project) whose `_firestore_api_internal` is an in-memory GAPIC stub, the
+same injection the production adapter uses and
+`tests/unit/fixtures/offline_firestore_sdk.py` shows. The fixture holds more
+than one item of each kind the body reads, so an interleaved loop fails on
+its second item, and a mutation control moves one read after the first
+staged write and expects the SDK's `ReadAfterWriteError`. The stub's
+`batch_get_documents` streams its responses in the reverse of the requested
+order, as Firestore may answer a BatchGet in any order, so a body that pairs
+snapshots with requests by position fails: every body keys `get_all` results
+by `snapshot.reference.path`. The repository's
+`tests/unit/fixtures/strict_firestore_transaction.py` cannot run these bodies:
+its `StrictFirestoreTransaction.get` and `get_all` raise
+`UnsupportedFirestoreOperationError` (391-395), and `StrictFirestore.get_all`
+serves only the `folder_id` projection (433-449). It stays the guard for the
+transactions it already covers. The retry path uses the same stub: an
+`Aborted` injected on the first `commit` makes the decorator rerun the whole
+read phase, and the second attempt commits.
 
 Table layout: one `documents` table keyed by full document path (`path text
 COLLATE "C"`, so a path prefix is a byte-order key range), with
@@ -3171,6 +3189,7 @@ plaintext DSN is then refused by the server rather than accepted.
 | Aurora | cluster `omi-aurora`, PostgreSQL 16.3 or later, Serverless v2, min 0.5 ACU / max 4 ACU, one writer, database `omi` |
 | Valkey | `omi-valkey`, `cache.t4g.micro`, one node, cluster mode disabled, TLS and AUTH on |
 | Secrets Manager | see below |
+| SQS | `omi-s3-object-created` (standard, SSE-SQS, 14-day retention, visibility 60 s, redrive to `omi-s3-object-created-dlq` after 5 receives; queue policy admits `s3.amazonaws.com` for the `omi-*` bucket ARNs in account 717494614307 only). Each `omi-*` bucket's notification configuration sends `s3:ObjectCreated:*` to it. `omi-task-role` gets `sqs:ReceiveMessage`, `DeleteMessage` and `GetQueueAttributes` on the queue. CloudWatch alarm `omi-s3-object-created-dlq-visible` on `ApproximateNumberOfMessagesVisible > 0`. Consumed by the late-object reaper ("S3 writes whose outcome is unknown") |
 | Logs | CloudWatch log groups `/ecs/omi-backend` and `/ecs/omi-pusher`, 30-day retention |
 | IaC | a new CDK app under `infrastructure/aws/`. The existing `infrastructure/opentofu` targets GCP only |
 
@@ -3481,9 +3500,11 @@ not an error in itself. Whether it is depends on the mode, as on GCS:
 `ValueError`. No retained caller passes either.
 
 **Out-of-band changes.** With every adapter mutation of a key serialized, no
-adapter write lands between the HEAD and the conditional call. A 412, a 404 at
-the call, or a 409 `ConditionalRequestConflict` therefore means a lifecycle
-expiration or a writer outside the adapter. The adapter then sends a fresh
+adapter write starts between the HEAD and the conditional call. A 412, a 404
+at the call, or a 409 `ConditionalRequestConflict` therefore means a lifecycle
+expiration, a writer outside the adapter, or an earlier adapter write whose
+response was lost and that S3 completed later ("S3 writes whose outcome is
+unknown"). The adapter then sends a fresh
 HEAD and applies the table again, inside the same lock, at most twice. A
 create-or-replace call asked for its bytes to land whatever was there, so it
 retries until it lands. Every other mode answers from the table for what the
@@ -3529,11 +3550,20 @@ retried with a new source HEAD under "Out-of-band changes".
   the S3 response. `begin_recovery` (`conversation_merge_jobs.py:197-249`)
   updates the same document to a new `lease_epoch` and `phase='recovering'`,
   and its commit waits for the row lock (a `lock_timeout` there surfaces as
-  `Aborted`, which `@firestore.transactional` retries). So a fenced copy either
-  completes, response included, before recovery's commit, or starts after it
-  and is refused. Once recovery has committed, no copy for the old epoch can
-  land, and a purge that recovery runs afterwards sees every object a copy
-  made. Calls without `fence` (the sync bridge) are unchanged.
+  `Aborted`, which `@firestore.transactional` retries). So no fenced copy can
+  start after recovery's commit, and a copy whose response the worker read
+  before its lock transaction committed is settled before recovery lists
+  anything. The lock does not settle a copy whose response was lost: a read
+  timeout, a dropped connection, or a worker that died mid-call ends the
+  lock transaction with the copy's outcome unknown. AWS documents that a
+  CopyObject can still be in progress when it answers 200, and that
+  disconnecting might cancel it, not that it does
+  ([CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)).
+  S3 can therefore complete such a copy after recovery has listed the
+  target's prefix and found it empty, and `IfNoneMatch: *` does not stop
+  it, because it tests only the destination. The fence claims nothing about
+  these copies; "S3 writes whose outcome is unknown" settles them. Calls
+  without `fence` (the sync bridge) are unchanged.
 
 This holds because every writer goes through the adapter. Each `omi-*` bucket
 policy denies `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`
@@ -3560,6 +3590,113 @@ Rejected alternatives:
   as a noncurrent version. Upstream's erasure contract requires versioning off.
 - A Valkey lock. It has no transaction scope, a crashed holder keeps it until
   its TTL, and Valkey is not durable.
+
+#### S3 writes whose outcome is unknown
+
+A PutObject or CopyObject is settled only by a response the adapter parsed:
+a success, or an S3 error answer (an error status, or the error body of a
+200 CopyObject). A transport error, a read timeout, a cancelled call or a
+worker that dies mid-call leaves the write unsettled, and S3 may complete it
+at any later time. No AWS document bounds that time. Releasing the per-key
+lock, a job's lease moving on, or a listing that finds the key absent settles
+nothing. This matters only where the port claims a prefix is erased while a
+write into it may be in flight: the conversation cascade (survivor, donors
+and merge sources, step 6 and the donor branch of "Cascade conversation
+delete"), merge rollback of a target ("Merge rollback"), and the account
+wipe's `{uid}/` purge ("Owner write fence and owner purge"). Each of those
+writers checks its fence before it sends (the merge job fence, the
+tombstone check in `archive_capture_bytes`, `storage.py:2541`, and
+`owner_storage_write_gate`, 174), so a
+write that is still unsettled after the erasure began was sent before it.
+
+**Erased-prefix ledger.** Before a purge lists a prefix it claims to erase,
+it commits one row, `s3_erased_prefixes/{sha256(bucket + '/' + prefix)}`, with
+`bucket`, `prefix`, `reason` (`conversation_delete`, `merge_rollback`,
+`account_wipe`) and `recorded_at`. The collection is top level, so the
+account wipe of `users/{uid}` does not delete it. Its rows hold ids and
+paths, no content, as `account_deletions/{uid}` already does after a wipe.
+Rows are never deleted, and a prefix recorded once is recorded for good: no
+retained flow writes new data under an erased conversation id (ids are
+minted once and tombstoned), or under an erased account's `{uid}/`, whose
+marker denies access for good once its wipe starts
+(`account_deletion_blocks_access` admits only `cancelled` and
+`billing_failed`, `database/account_deletion_policy.py:11`, 65-67, and a
+cancel is possible only before the wipe is claimed). A retained-capture retraction
+(`retract_sync_bridge_source`, `retain_capture=True`) purges no audio and
+records no row.
+
+The seam is `utils/other/s3_storage.py::record_erased_prefix(bucket, prefix, reason)`,
+one `create` (an existing row is kept). `delete_conversation_audio_files`
+(`storage.py:1245`) calls it for each prefix before that prefix's first
+listing, which covers the cascade survivor (step 6), every donor and merge
+source (the donor branch) and the merge rollback's audio purge, and
+`delete_owner_bucket_prefix` (`account_deletion_operational_holds.py:47-66`)
+calls it before its first listing. Each caller is past its own point of no
+return when it does: the cascade's tombstone (step 2), the rollback's
+`begin_recovery` commit, the wipe's claim. A failure to record raises before
+anything is listed or deleted, so the purge fails as any purge step fails
+and is retried by its owner.
+
+**Late-object reaper.** Every `omi-*` bucket sends
+`s3:ObjectCreated:*` notifications to the SQS queue
+`omi-s3-object-created` (SSE-SQS, 14-day retention, redrive to
+`omi-s3-object-created-dlq` after 5 receives). A long-poll consumer in the
+backend task, started beside the finalization dispatcher, handles each
+event: it takes every `/`-delimited ancestor of the event's key, reads their
+ledger ids in one BatchGet keyed by path, and when any is recorded deletes
+that object version through the adapter (DeleteObject by key and the event's
+`versionId`, which is `null` with versioning off, under the per-key lock).
+It then deletes the message. A key under no recorded prefix is left alone. A
+failure leaves the message for redelivery.
+
+This needs no time bound on S3. Let L be the moment a purge's listing
+starts; its ledger row committed before L. A write that S3 completes before
+L is in the listing, and the purge deletes it. A write that completes after L
+produces its notification after that, so the consumer reads the ledger after
+the row committed and deletes it. Either way the object is erased, whenever
+S3 completes it. The purge's own success (a cascade 204, a merge job's
+`rolled_back`, a finished wipe) still means "nothing remains that S3 had
+completed when the listing ran"; the ledger and the reaper own the rest.
+
+Two backstops cover a consumer that is down. The DLQ alarms on any message,
+and the reconciler's 60 s tick sweeps, once a day, every ledger prefix
+recorded in the last 30 days, which covers a consumer outage longer than
+the queue's 14-day retention for a write that completed in that time. The
+sweep's own deletes go through the same lock. An object that S3 completes
+more than 30 days after its prefix was erased and whose notification is
+lost is outside this design; AWS designs S3 event notifications to be
+delivered at least once
+([event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html)).
+
+This is not the SQS that "Durable finalization" rejects. There the producer
+is the task itself, so the durable job rows record every unit of work and a
+queue would add nothing. Here the producer is S3, outside the task, and the
+queue is the only durable record that a late object exists: S3 can deliver
+notifications only to SQS, SNS, Lambda or EventBridge, and only SQS buffers
+them while the single task is down without adding a second compute surface.
+
+Rejected alternatives:
+
+- Waiting a fixed time before declaring a prefix erased. AWS states no bound
+  on a disconnected copy, so any wait is a guess, and it would hold every
+  cascade delete open for that long.
+- Copying merge chunks into a staging prefix with a lifecycle rule and
+  promoting them at the seal. Lifecycle bounds a late object by days, not by
+  the purge, the promotion is a second unsettled copy, and the cascade and
+  account purges, which have the same exposure, would gain nothing.
+- A Lambda subscriber. It adds a second compute surface and IAM role for a
+  check the task already makes through the adapter's lock.
+
+**Tests** (the storage card), against moto S3 and SQS with a scripted stub in
+front of S3, ordered with latches, no load: (a) an `archive_capture_bytes`
+PutObject for a conversation passes its tombstone check, then the stub holds
+the object and answers a read timeout; the cascade delete answers 204; the
+stub materializes the object and emits its event; the reaper deletes it. (b)
+The same with an owner-gated PutObject in flight across an account wipe's
+`{uid}/` purge. (c) Every ledgered purge commits its row before its first
+listing (write log), and a failed row `create` deletes nothing. (d) The
+consumer's BatchGet is keyed by path against a stub that answers in reverse
+order. The merge rollback case is under "Cascade conversation delete".
 
 #### Owner write fence and owner purge
 
@@ -3993,10 +4130,11 @@ five attempts, in the two phases of "Transaction order":
 
 Read phase. Nothing is staged until every read below has returned.
 
-1. `transaction.get_all([row, u/transcript_corrections/{id}])`. Decode both
-   overlays and take the union of their `change_id`s.
+1. `transaction.get_all([row, u/transcript_corrections/{id}])`, each
+   snapshot taken by its `reference.path`. Decode both overlays and take the union of their `change_id`s.
 2. One `transaction.get_all` of `u/review_changes/{safe_id(change_id)}` for
-   every id in that union. Decode each entry. If its
+   every id in that union, with each snapshot matched to its id by
+   `snapshot.reference.path`, never by position. Decode each entry. If its
    `transcript_overlay.conversation_id` is this id, the entry and its
    `u/review_do_not_redo/{safe_id(edit_key)}` marker go on the delete list.
    If it names another id, a merge moved it, and it stays with the
@@ -4036,9 +4174,10 @@ read on the `documents` primary key, `path >= '{doc}/' AND path < '{doc}0'`
 adapter's `begin_transaction` bound to the SDK transaction's id
 (`transaction._id`), so it is inside the same `SERIALIZABLE` transaction as
 the SDK reads and the commit. It returns `DocumentReference`s for the write
-phase to delete. Against `StrictFirestoreTransaction` the seam calls the
-fixture's `_assert_read_allowed` first, so a descendant read after a staged
-delete fails the unit test exactly as a document read would. The key column
+phase to delete. The seam takes its transaction id from
+`_helpers.get_transaction_id(transaction)`, so a descendant read after a
+staged delete raises `ReadAfterWriteError` exactly as an SDK document read
+would ("Transaction order"). The key column
 uses `COLLATE "C"`, so the range is byte order, and serializable isolation locks the range. A child writer that reads the
 parent in its own transaction, which is the case upstream's second sweep
 exists for (`conversations.py:2625-2628`), is serialized against it: either
@@ -4208,7 +4347,13 @@ collections, and `key` on `lake_upload_candidates`.
      126-134). The old worker can still be between two checkpoints, so each
      of its pre-seal target writes is fenced on the job document itself:
      - every chunk copy, by the merge job fence of "Copy to another key"
-       (a share lock on the job document, held across the S3 call);
+       (a share lock on the job document, held across the S3 call). The
+       fence stops a copy from starting after recovery's commit. It does not
+       settle a copy that started before it and whose response was lost:
+       S3 may still complete that copy later. The rollback therefore records
+       the target's prefixes in the erased-prefix ledger before it lists
+       them, and the late-object reaper deletes any object that lands under
+       them afterwards ("S3 writes whose outcome is unknown");
      - the provisional row (385) and its photos (401,
        `store_conversation_photos`, already one transaction) become one
        transaction. Its read phase reads the job document and checks
@@ -4218,22 +4363,82 @@ collections, and `key` on `lake_upload_candidates`.
        committed first, this transaction aborts, rereads, and raises
        `MergeLeaseLost` with nothing written; if it committed first,
        recovery retries and its cleanup finds the row and photos.
-     - `process_conversation` (with `reprocess`) writes action items and
-       memories for the target while it runs, under
-       `processing_admission_guard`, whose heartbeat renews the target row's
-       `processing_admitted_at` (`utils/conversations/lifecycle.py:511-541`).
-       The helper reads the target row first, and while the row is
-       `processing` with `processing_admitted_at` newer than
-       `get_stale_processing_orphan_after()`
-       (`database/conversation_finalization_jobs.py:176`) it deletes
-       nothing and returns `False`. A processor that is still renewing is
-       still writing, so rollback waits for it to finish; one that stopped
-       renewing for that long is a crashed orphan by the crash-orphan
-       sweep's own definition, which the port adopts.
+     - the processor. Upstream runs step 8 (`process_conversation` under
+       `processing_admission_guard` with `reprocess`, or
+       `lifecycle_service.complete` without it, `merge_conversations.py:403-423`)
+       before `transfer` seals the job (425-437). That processor has no
+       job authority at all. With `reprocess`, which the app always sends
+       (`conversations.dart:1485-1495`), it commits the target as
+       `completed` (`process_conversation.py:2902-2959`) and only then
+       extracts memories and writes action items, inline or queued on
+       `postprocess_executor` (3127-3150). `create_documents` checks the
+       account generation, not the merge epoch or the target's status
+       (`database/action_items.py:1474-1505`). Its heartbeat renews
+       `processing_admitted_at` only while the row is `processing`
+       (`conversation_finalization_jobs.py:3134-3152`) and stops for good
+       on one renewal error (`lifecycle.py:496-508`) while the processor
+       runs on. A fresh-lease check in the rollback helper is a liveness
+       observation, not a fence: it cannot see the derived-effects tail
+       after the `completed` commit, a queued action-item write, or a live
+       processor whose heartbeat died.
 
-     So once recovery's commit is visible, no copy, row or photo for the old
-     epoch can land after the purge that follows it, and rollback does not
-     purge under a processor that is still writing.
+       **Port change: step 8 runs after the seal.** The worker calls
+       `transfer` (the seal) directly after the provisional row and photo
+       transaction, and runs step 8, unchanged, only once `transfer` has
+       returned. The held created webhooks, the source loop and
+       `dispatch_merge_completed` follow, in upstream's order. `transfer`
+       does not depend on step 8: it reads the target's transcript, which
+       step 8 does not rewrite, and the placements computed at step 2. A
+       sealed job is never rolled back (`begin_recovery` sends it to
+       `resume_cleanup`, `conversation_merge_jobs.py:216-235`), so every
+       processor effect, including the post-`completed` tail and any queued
+       write, lands on a conversation the job keeps, and none can land
+       under a rollback. The rollback helper loses its fresh-lease deferral
+       and reads no lease. After the seal the processor's durable owner is
+       the one every processing row has: a worker that dies mid-step-8
+       leaves the target `processing`, and the crash-orphan sweep
+       (`get_stale_processing_orphan_candidates`,
+       `conversation_finalization_jobs.py:2700`;
+       `complete_orphan_conversation`,
+       `conversation_processing_recovery.py:184`) settles it as it settles
+       any crashed processor, while `resume_cleanup` finishes the sources.
+       A renewal failure there is upstream's exposure for every processing
+       row and cannot strand erased data, because nothing of the target is
+       being erased. Step 8 now sees the moved correction overlay on the
+       target. That is the state of any reprocess of a corrected
+       conversation: the persist payload (`_normal_persist_payload`,
+       `process_conversation.py:2363-2392`) is the `Conversation` model,
+       which has no overlay field, and the persist path keeps the exact
+       committed transcript blob of a row with `has_transcript_corrections`
+       (`_reapply_current_manual_assignments`, `database/conversations.py:863-869`,
+       called from `persist_processing_result_with_lifecycle` at 1518), so
+       the moved anchors stay valid. `enqueue_conversation_artifact_build`
+       (389-397) stays before the seal and is not called, because
+       `AUDIO_MERGE_DISPATCH_MODE` is unset (`utils/cloud_tasks.py:162-163`).
+     - other writers of the target id. `POST /v1/conversations/merge`
+       returns `merged_conversation_id` before the worker runs
+       (`routers/conversations.py:2696-2702`), so the app can address the
+       provisional row. The row transaction above writes it with
+       `merge_target_pending=<job_id>`, and `transfer`'s `seal()` deletes
+       that field on the target in the seal's own commit (it already read
+       the target in its read phase). Rollback never clears it; it deletes
+       the row. `_get_valid_conversation_by_id` (`routers/conversations.py:178`,
+       29 call sites in `routers/`) answers 409 for a row that carries the
+       field, and so do the transcript `record_change` and `set_undone`
+       (`database/review_transcript_changes.py:29`, 154), which read the row
+       inside their own transactions. A static test on the port tree lists
+       every route with a `conversation_id` path parameter and fails unless
+       it calls `_get_valid_conversation_by_id` or is on a reviewed list of
+       read-only routes, so a new writer cannot bypass the check. The
+       field changes only from present to absent at a seal, which is
+       irreversible, so a writer that read it absent read a sealed target,
+       and one that read it present writes nothing. Before the seal the only
+       writers of the id are therefore the fenced worker steps above.
+
+     So once recovery's commit is visible, no row or photo for the old epoch
+     can land after the purge that follows it, no processor effect for the
+     target can land at all before a seal, and a copy whose outcome is still
+     unknown is deleted by the reaper whenever S3 completes it.
 - `erase_accepted_conversation` (`conversations.py:1544`): reached only when
   `accepts_conversation_deletes()` is true, so not in the port.
 - `routers/developer.py:2521-2530` repeats steps 2 and 8. The `developer`
@@ -4294,9 +4499,9 @@ adapter and moto S3:
   not from an optimistic client list. A `DELETE` from that fresh client
   answers 204, and the row, the overlay, the journal entry and every
   descendant are gone while the tombstone remains.
-- Read-before-write, strict: run 8d.1's transaction body against
-  `StrictFirestoreTransaction` with `allow_reads_after_writes=False`, seeded
-  with the state that two real edits (one undone) and one late child leave:
+- Read-before-write, pinned SDK: run 8d.1's transaction body through a real
+  `firestore_v1.Client` over the in-memory GAPIC stub of "Transaction
+  order" (BatchGet answered in reverse request order), seeded with the state that two real edits (one undone) and one late child leave:
   an overlay and a corrections document naming two `change_id`s, two
   `u/review_changes` entries for this conversation, a third entry that a
   merge moved to another conversation, one Undo marker and one descendant.
@@ -4305,8 +4510,11 @@ adapter and moto S3:
   document, the descendant and the row, with every read logged before the
   first staged write. Mutation control: the same body with the journal reads
   moved inside the delete loop, and again with the descendant read moved
-  after the overlay delete, each raises `ReadAfterWriteError`. Retry on the
-  adapter: with an `Aborted` injected on the first commit, the second
+  after the overlay delete, each raises the SDK's `ReadAfterWriteError`
+  before the stub receives the read. A third control pairs the step-2
+  snapshots with the requested ids by position and, against the reversed
+  stub, deletes the moved entry: the test fails it. Retry on the
+  stub: with an `Aborted` injected on the first commit, the second
   attempt reads again, an edit committed between the two attempts is in its
   delete list, and the route answers 204.
 - Racing edit and late child, ordered with latches, no load: (a) an edit
@@ -4400,14 +4608,45 @@ adapter and moto S3:
     phase of the row transaction instead: recovery commits first, the
     released transaction aborts, rereads, raises `MergeLeaseLost`, and no
     target row or photo is ever written.
-  - Live processor: with `reprocess`, `process_conversation` is held at a
-    latch while its admission heartbeat runs, and the job's own heartbeat is
-    stopped so its lease comes due.
-    `reconcile` answers `cleanup_pending` and deletes nothing: the
-    retraction did not run and the target's chunks, row and items remain.
-    Released, the processor completes and the worker's next `checkpoint`
-    raises `MergeLeaseLost`. The next `reconcile` cleans up and answers
-    `rolled_back` with the prefix, items and row gone.
+  - Lost copy response, ordered with latches, no load: the scripted S3 stub
+    accepts one fenced CopyObject, holds the object back, and answers the
+    worker with a read timeout, so the lock transaction ends with the
+    outcome unknown and the worker stops. With the lease due, `reconcile`
+    commits `begin_recovery`, records the target's prefixes in
+    `s3_erased_prefixes` (a write-log assertion that each row precedes that
+    prefix's first listing), finds the prefix empty, and answers
+    `rolled_back`. The stub then materializes the held object and emits its
+    `ObjectCreated` event. The reaper deletes that version through the
+    adapter, and a versioned listing of the prefix is empty. A second run
+    kills the worker inside the copy instead of timing it out, with the same
+    result. A third run drops the event: the next daily ledger sweep
+    deletes the object. Controls: an `ObjectCreated` event under a prefix
+    with no ledger row (a live conversation's `chunks/`) deletes nothing,
+    and with the reaper disabled the late object survives, so the test
+    fails without it. Upstream has no ledger and fails the first run.
+  - Processor after the seal, write-log order: with `reprocess`, the seal's
+    `phase='source_cleanup'` commit and the deletion of the target's
+    `merge_target_pending` precede the first write `process_conversation`
+    makes and any `lifecycle_service.complete` call. A spy on
+    `process_conversation` records no call in any run that stops before the
+    seal (the copy-before-row, outstanding-copy and lost-response runs), and
+    in each of those no `u/action_items` row and no memory with the
+    target's id exists before or after `rolled_back`.
+  - Processor tail, ordered with latches, no load: hold the processor (a)
+    after its `completed` commit and before `_extract_memories`, (b) before
+    a queued `_save_action_items` runs on `postprocess_executor`, and (c)
+    with the admission heartbeat's `renew_processing_lease` raising once, so
+    the heartbeat stops while the processor runs. In each, stop the job's
+    heartbeat so its lease comes due. `begin_recovery` sends the sealed job
+    to `resume_cleanup`, never to rollback: the target row stays, the
+    released processor's memories and action items land on it and remain,
+    and the sources end deleted. No run purges any target prefix.
+  - Pre-seal client write: with the worker held between the row
+    transaction and `transfer`, `PATCH .../segments/text` and
+    `POST .../reprocess` on `merged_conversation_id` each answer 409 and
+    write nothing. Recovery rolls back; the same calls then answer 404. The
+    static route test passes on the port tree and fails on a fixture route
+    that takes `conversation_id` and writes without the shared lookup.
   - Donor-of-source S3 failure: `ServiceUnavailable` on the sync donor's
     `chunks/` purge. The source's row is still present, recovery replays
     `delete_merged_source` for it, and the donor's prefix ends empty.
@@ -4564,6 +4803,9 @@ SQS therefore adds a service, a DLQ to inspect and an IAM surface without
 shortening any bound above. Revisit when the backend runs more than one task,
 or finalization moves to its own service. Then the extracted handler is the
 SQS consumer's body, and only `enqueue_listen_finalization_job` changes again.
+The port's one queue, `omi-s3-object-created`, is not this: its producer is
+S3, not the task, so no job row could record its events ("S3 writes whose
+outcome is unknown").
 
 **Other paths that call Cloud Tasks directly.** These were checked for the
 same gap. None is on the MVP path in `in_process` mode:
