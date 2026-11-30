@@ -3154,11 +3154,13 @@ serving an object.
 | --- | --- |
 | `omi-private-cloud-sync-…` | `merged/` expire after 3 days, `playback/` after 30 days |
 | `omi-audio-derived-…` | `merged/` expire after 3 days, `playback/` after 30 days |
-| every `omi-*` bucket | `AbortIncompleteMultipartUpload` after 1 day |
+| every `omi-*` bucket | `AbortIncompleteMultipartUpload` after 1 day. This is a cost backstop for uploads made outside the adapter, not an erasure step (see "Single-request writes, no multipart") |
 
-Resumable uploads become multipart uploads. The GCS generation and
-metageneration preconditions, listing metadata and bucket posture checks are
-mapped in "Object storage: S3 identity, fences and erasure guards".
+GCS resumable, streamed and composed uploads do not become S3 multipart
+uploads. Every retained write is one PutObject or one CopyObject. The write
+surface, the GCS generation and metageneration preconditions, listing metadata
+and bucket posture checks are mapped in "Object storage: S3 identity, fences
+and erasure guards".
 
 **No public object URLs.** Every bucket blocks public access, so no storage
 helper may return an object's bare URL to a client. `blob.public_url`,
@@ -3207,10 +3209,69 @@ its cache TTL both end before then.
 
 ### Object storage: S3 identity, fences and erasure guards
 
-The retained storage code relies on four GCS facts that S3 does not provide:
-server-checked generation and metageneration, metadata in listings, a
-module-name test for a real bucket, and the posture checks on the canonical
-bucket. Each of them sits on a write-fence or erasure path that the MVP keeps.
+The retained storage code relies on five GCS facts that S3 does not provide:
+resumable and composed uploads that end in one object write, server-checked
+generation and metageneration, metadata in listings, a module-name test for a
+real bucket, and the posture checks on the canonical bucket. Each of them sits
+on a write-fence or erasure path that the MVP keeps.
+
+#### Single-request writes, no multipart
+
+**Decision.** The `S3StorageClient` makes every object write a single request:
+one PutObject for new bytes and one CopyObject for a copy or a metadata patch.
+It has no multipart path. S3 sets an object's user metadata at
+`CreateMultipartUpload`, holds the parts outside any object listing, and makes
+the bytes visible at `CompleteMultipartUpload`. That is a three-stage writer,
+and neither the identity minting nor the per-object lock below could cover it
+without an upload-ID lifecycle of its own. The MVP does not need multipart: a
+single PutObject or CopyObject carries up to 5 GiB, and the largest retained
+object is a merged playback WAV, about 115 MB per hour of 16 kHz mono PCM.
+
+The GCS write calls map as follows. The table covers every write call the
+retained code makes on a storage blob or bucket:
+
+| GCS call | Retained callers | S3 adapter |
+| --- | --- | --- |
+| `upload_from_string` | audio chunks (`storage.py:803`, 816), the merged playback WAV (1731), speaker and owner prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), archive captures (`archive_capture_bytes`, 2543) | One PutObject with `Content-Length` and `ChecksumSHA256` |
+| `upload_from_filename` | `upload_multi_chat_files` (2363), `upload_postprocessing_audio` (483). The other file uploads in `storage.py` write buckets that stay unset | The file is read from disk and sent as one PutObject |
+| `upload_from_file` | `cap_hold.upload_held_audio` (`utils/sync/cap_hold.py:121`), reachable only with STT cap dispatch, which stays off | The stream is read to its end and sent as one PutObject. `chunk_size` is ignored |
+| `blob.open('wb')` | `upload_audio_chunks_batch` (`storage.py:1100-1107`) | A writer that spools into a `SpooledTemporaryFile` (8 MiB in memory, then a temporary file) and sends one PutObject on `close()`. An exception inside the `with` block discards the spool and sends nothing, as an unfinished GCS resumable upload leaves no object |
+| `copy_blob` | merge audio copy (`merge_conversations.py:778-782`), frame-request promotion (cut) | One CopyObject. The source is HEADed first, and a source over 5 GiB raises `ValueError` |
+| `patch()` | `_backfill_chunk_metadata` (`storage.py:839`), `link_archive_captures` (2642), `audio_packs.link_conversations` (321) | One CopyObject onto the same key (see "Object identity") |
+| `compose` | `live_cap_staging.seal` (`utils/sync/live_cap_staging.py:551`), reachable only with STT cap dispatch | Raises `NotImplementedError`. Lifespan startup refuses `STT_CAP_DISPATCH_ENFORCEMENT=true` while the storage client is S3 |
+| `create_resumable_upload_session`, `rewrite` | the object lake (`object_lake.py:280`, `BUCKET_OBJECT_LAKE` unset) and a migration script that is not deployed | Raise `NotImplementedError` |
+
+A body over 5 GiB raises `ValueError` before any request is sent. Create-only
+semantics carry over unchanged: `if_generation_match=0` on any of these calls
+becomes `If-None-Match: *` on the one PutObject.
+
+The adapter calls boto3 `put_object`, `copy_object`, `get_object`,
+`head_object`, `delete_object`, `list_objects_v2`, `list_object_versions`,
+the bucket-configuration reads and `generate_presigned_url`. For the purge
+drain below it also calls `list_multipart_uploads`, `abort_multipart_upload`
+and `list_parts`. It never calls `create_multipart_upload`, `upload_part`,
+`upload_part_copy` or `complete_multipart_upload`. It never calls the managed
+transfer methods `upload_file`, `upload_fileobj` or `copy`, because
+`s3transfer` switches to multipart above 8 MB by default.
+
+Enforcement, because IAM cannot tell a multipart upload from a single PUT
+(`CreateMultipartUpload`, `UploadPart` and `CompleteMultipartUpload` all
+authorize as `s3:PutObject`):
+
+- A unit test registers a botocore `before-call` handler on
+  `s3.CreateMultipartUpload`, `s3.UploadPart`, `s3.UploadPartCopy` and
+  `s3.CompleteMultipartUpload` that fails the test. It then drives every
+  adapter write method with a 64 MiB body, and each retained caller in the
+  table, against moto.
+- A static test asserts that `utils/other/s3_storage.py` is the only production
+  module that builds an S3 client, and that no production module names one of
+  those four operations or a managed transfer method.
+
+Rejected: supporting multipart, with the identity metadata set at
+`CreateMultipartUpload`, `CompleteMultipartUpload` sent under the per-object
+lock with `If-Match` or `If-None-Match`, and every upload ID drained and
+verified before a purge completes. No retained writer needs more than 5 GiB,
+and that design adds an upload-ID lifecycle to every write and erasure path.
 
 #### Object identity: generation and metageneration
 
@@ -3244,8 +3305,7 @@ one conversation link.
 The `S3StorageClient` (`utils/other/s3_storage.py`, new) therefore mints and
 checks the identity itself:
 
-- **Minting.** Every PutObject and CompleteMultipartUpload sets
-  `x-amz-meta-omi-generation` to a fresh random positive 63-bit integer
+- **Minting.** Every PutObject sets `x-amz-meta-omi-generation` to a fresh random positive 63-bit integer
   (`secrets.randbits(63) or 1`), `x-amz-meta-omi-metageneration=1` and
   `x-amz-meta-omi-created` (ISO 8601). A metadata patch is a CopyObject onto
   the same key with `MetadataDirective=REPLACE`, the same content type and
@@ -3262,9 +3322,11 @@ checks the identity itself:
   response's `omi-generation` with G before it returns the body, and raises
   `PreconditionFailed` on a mismatch. The body and the headers come from one
   response, so the check is exact and needs no lock.
-- **Mutation.** Every PutObject overwrite, CopyObject patch and DeleteObject
-  runs inside a per-object lock, conditional or not. The lock is a short Aurora
-  transaction: `SET LOCAL lock_timeout = '5s'`, then
+- **Mutation.** Every PutObject that is not create-only, every CopyObject and
+  every DeleteObject runs inside a per-object lock, conditional or not. With
+  multipart ruled out, these three calls and the create-only PutObject are
+  the only adapter calls that change what a reader of the key sees. The lock
+  is a short Aurora transaction: `SET LOCAL lock_timeout = '5s'`, then
   `SELECT pg_advisory_xact_lock(hashtextextended('<bucket>/<key>', 0))`.
   Inside it the adapter sends HeadObject and compares `omi-generation` and
   `omi-metageneration` with any `if_generation_match`,
@@ -3274,7 +3336,8 @@ checks the identity itself:
   lock timeout becomes `ServiceUnavailable`, which callers already retry. The
   transaction commits after the S3 response.
 
-This holds because every writer goes through the adapter. Each `omi-*` bucket
+This holds because every writer goes through the adapter, and the adapter
+writes each object in one request. Each `omi-*` bucket
 policy denies `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`
 to every principal except `omi-task-role`. With all adapter mutations of one
 key serialized, no write can land between the HEAD and the conditional call,
@@ -3310,8 +3373,12 @@ account-deletion fence for every S3 bucket:
 
 The port renames the function `_uses_real_object_store_bucket` and returns true
 for `google.cloud.storage` buckets and for `utils.other.s3_storage.S3Bucket`.
-Test fakes stay hermetic, as today. `delete_owner_bucket_prefix` keeps its
-body, and the adapter maps what it calls:
+Test fakes stay hermetic, as today. `delete_owner_bucket_prefix`
+(`database/account_deletion_operational_holds.py:47-66`) gains one call, made
+twice: before its first listing and again before its verification re-list it
+calls `bucket.drain_incomplete_uploads(prefix)` when the bucket has that
+method, which only `S3Bucket` does. The rest of its body is unchanged, and the
+adapter maps what it calls:
 
 - `list_blobs(versions=True)` becomes ListObjectVersions over the prefix. A
   bucket that ever had versioning on cannot hide noncurrent versions or delete
@@ -3319,10 +3386,44 @@ body, and the adapter maps what it calls:
   `delete(if_generation_match=…, if_metageneration_match=…)` deletes by
   `VersionId` under the lock above. With versioning never enabled, every
   `VersionId` is `null`.
-- Before listing, the adapter's prefix purge lists `ListMultipartUploads`
-  under the prefix and aborts each upload. Incomplete multipart parts hold bytes
-  that no object listing shows, so an upload that account deletion interrupts
-  would otherwise survive it. The bucket lifecycle rule above is the backstop.
+- `drain_incomplete_uploads(prefix)` erases incomplete multipart uploads and
+  proves they are gone. The adapter never starts one, so any it finds came from
+  outside the adapter under `omi-task-role`, for example an operator's
+  `aws s3 cp`. Their parts hold bytes that no object listing shows. AWS notes
+  that a part upload in flight during `AbortMultipartUpload` may still succeed,
+  so one abort can leave bytes behind, and it recommends aborting again and
+  checking with ListParts
+  ([AbortMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html)).
+  The drain therefore runs in rounds, at most 5, with 1, 2, 4 and 8 s between
+  them:
+  1. Page through `ListMultipartUploads(Prefix=prefix)`. The round's work set
+     is what it lists plus every upload the previous round kept, because an
+     aborted upload can drop out of that listing while ListParts still shows
+     parts. If the work set is empty, the drain is done.
+  2. For each `(Key, UploadId)`, send `AbortMultipartUpload`. `NoSuchUpload`
+     counts as aborted.
+  3. For each, send `ListParts`. `NoSuchUpload`, or an empty part list,
+     means that upload is drained. Any listed part keeps it for the next
+     round.
+
+  An upload still in the work set after the last round raises
+  `ServiceUnavailable('incomplete multipart upload remains')`.
+  `delete_owner_bucket_prefix` then raises. In an account wipe that is a
+  `required_failures` entry (`services/users/account_deletion.py:212-214`),
+  so the wipe stays unfinished and is run again. In the
+  cascade delete the background task raises and logs, as any storage failure
+  there does upstream. The next cascade or account purge of that prefix drains
+  it again. A
+  `CompleteMultipartUpload` that raced an abort turns its parts into an object
+  version. Because the drain runs before the version listing, that version is
+  deleted with the others, and if it appeared later, the verification re-list
+  raises `owner storage purge left objects` as it does today. The 1-day
+  lifecycle rule only bounds the cost of an upload abandoned outside a purge.
+  It is not part of erasure.
+
+  Single-key deletes, such as a chat file or a linked original, do not drain.
+  Nothing in the adapter creates an incomplete upload, and the conversation
+  and account purges drain every prefix they purge.
 - `assert_no_protected_object_hold` reads GCS hold fields. The adapter fills
   `event_based_hold` from `ObjectLockLegalHoldStatus == 'ON'`,
   `retention.mode` and `retain_until_time` from `ObjectLockMode` and
@@ -3370,7 +3471,7 @@ skip the canonical branch:
 - The account purge skips the bucket (`storage.py:265`, `if not bucket_name`).
 
 Rejected: provisioning a Sydney canonical bucket now. It would add an erasure
-dependency, and a background failure after a 200 DELETE if misconfigured, for a
+dependency, and a background failure after a 204 DELETE if misconfigured, for a
 bucket that nothing writes.
 
 **Guard port.** Setting the variable later must neither fail nor weaken the
@@ -3378,7 +3479,7 @@ upstream checks. `get_canonical_audio_bucket` (`storage.py:2653`) requires
 location `us-central1`, versioning off and soft delete off. An S3 bucket has no
 `soft_delete_policy` and is not in `us-central1`, so it would raise on every
 call. In a cascade delete that happens in the background task after the
-route has answered 200, before `audio_packs.delete_conversation` and before
+route has answered 204, before `audio_packs.delete_conversation` and before
 the private and derived purge. The port keeps the GCS branch verbatim and adds
 an `S3Bucket` branch that calls `bucket.erasure_posture()`. Every call in it
 passes `ExpectedBucketOwner=717494614307`.
@@ -3395,7 +3496,7 @@ cached for 300 s, as upstream. The task role gains `s3:GetBucketLocation`,
 `s3:GetBucketVersioning`, `s3:GetBucketObjectLockConfiguration` and
 `s3:GetReplicationConfiguration` on that bucket only. When the variable is set,
 lifespan startup calls the validator once and fails the boot on any error, so
-a misconfigured bucket fails the deploy rather than a cleanup after a 200
+a misconfigured bucket fails the deploy rather than a cleanup after a 204
 DELETE.
 
 **Tests** (the storage card):
@@ -3407,9 +3508,34 @@ DELETE.
   `raw-sync/` original whose link exists only in object metadata. Run
   `DELETE /v1/conversations/{id}?cascade=true`, then drain the background task.
   Assert that it completes without raising and that every one of those
-  objects is gone, including the linked original and an aborted multipart
-  upload under `merged/`. Assert that an unrelated conversation's objects
-  survive.
+  objects is gone, including the linked original. Assert that an unrelated
+  conversation's objects survive.
+- Single-request writes: the botocore `before-call` guard from "Single-request
+  writes, no multipart" is armed for the whole storage suite, so any
+  multipart call fails the run. A 64 MiB `blob.open('wb')` write and a 64 MiB
+  `upload_from_file` each send exactly one PutObject. An exception inside
+  `blob.open('wb')` sends nothing and leaves no key. `compose`,
+  `create_resumable_upload_session` and `rewrite` raise, and startup with
+  `STT_CAP_DISPATCH_ENFORCEMENT=true` on S3 fails.
+- Drain, against a scripted S3 stub (moto cannot interleave a part upload with
+  an abort):
+  - An upload under `merged/{uid}/{cid}/` whose first `ListParts` after the
+    abort still lists one part, standing for a part upload that landed after
+    the abort. The drain aborts a second time, the next `ListParts` answers
+    `NoSuchUpload`, and the cascade purge completes. Assert two aborts and
+    that the purge reports success only after the second.
+  - An upload whose parts list after every round. The drain raises after 5
+    rounds and `delete_conversation_audio_files` raises. The same stub under
+    `delete_all_user_storage_objects` raises too, and the account wipe stays
+    unfinished. A second run against a stub that has drained succeeds.
+  - A completion that wins the race: the abort answers `NoSuchUpload`, and
+    the upload's key now has an object version. The version pass deletes it.
+    When the stub instead adds that version only after the version listing,
+    the verification re-list raises.
+  - Account purge (`delete_all_user_storage_objects`) with an incomplete
+    upload under each of `chunks/{uid}/` in `BUCKET_PRIVATE_CLOUD_SYNC` and
+    `{uid}/` in `BUCKET_CHAT_FILES`. Both are drained and verified before the
+    purge returns.
 - Canonical configured on a Sydney bucket with no versioning, Object Lock or
   replication: the validator passes. Seed a source, a pack and its manifest
   for the conversation plus an unaffected capture, then run the same cascade
@@ -3428,6 +3554,136 @@ DELETE.
   conversation ids and `omi-metageneration=3`. A delete under a stale
   `if_metageneration_match` refuses. `owner_storage_write_gate` calls
   `external_write_fence` for an `S3Bucket` and not for a test fake.
+
+### Cascade conversation delete: the synchronous chain
+
+`DELETE /v1/conversations/{conversation_id}?cascade=true` answers 204 with no
+body (`routers/conversations.py:1436`). The released app treats exactly 204 as
+success, retries only 409 within its budget, and shows any other answer as a
+failed delete (`app/lib/backend/http/api/conversations.dart:331-332`). The port
+keeps that contract. Everything below runs before the 204, except the audio
+erasure, which runs as a background task (see "Canonical audio" and
+"Owner write fence and owner purge").
+
+The chain keeps upstream's cleanup steps even where the port disables the
+provider that feeds them. Disabling a route or a writer does not disable the
+cleanup that a retained route calls, so each step below says what it reads in
+the port and why it is inert or real.
+
+**One client for every plane.** The chain uses four Firestore client seams.
+All four resolve to the Aurora adapter, so no step needs a second adapter or a
+no-op:
+
+- `database._client.db` and `get_firestore_client()` are the adapter itself.
+- `get_data_plane_firestore_client()` (`database/_client.py:345`) returns
+  `get_firestore_client()` when `OMI_FIRESTORE_DATA_PLANE_PROJECT` is unset and
+  the service name does not contain `desktop-backend`
+  (`_build_data_plane_firestore_client`, 289-311). The port leaves that
+  variable and `FIRESTORE_EMULATOR_HOST` unset, and its ECS service is
+  `omi-backend`.
+- `account_deletion_firestore_client` (`database/account_deletion_marker.py:15`)
+  and `space_keys.space_key_firestore_client` (`utils/other/space_keys.py:104`)
+  both call that data-plane seam.
+
+The batch-pipeline, lake-candidate and deletion-marker collections are
+therefore ordinary collections in the adapter's `documents` table. A unit test
+asserts that, with the port's environment, all four seams return the same
+client object.
+
+**Mode.** `is_conversation_batch_purge_dispatch_configured()`
+(`utils/cloud_tasks.py:260`) is false, because `ACCOUNT_DELETION_TASKS_QUEUE`
+is unset. So `accepts_conversation_deletes()` is false. The route never takes
+the accepted, deferred path (`_accept_conversation_delete`), it waits up to
+20 s for a busy gate (`CONVERSATION_DELETE_GATE_WAIT_SECONDS`), and
+`deferred_batch_purges` (1478) yields without arming an obligation. As a
+result, `record_deletion` purges batch rows inline.
+
+| Step (source) | Port store and provider | Disabled-provider behavior | Failure answer |
+| --- | --- | --- | --- |
+| 1. Account gate: `destructive_operation_gate(kind='explicit_memory_deletion', wait_seconds=20)` (`conversations.py:1456-1467`, `database/legal_holds.py:608`) | `account_deletions/{uid}`, `legal_hold_deletion_gates/{uid}` and the gate document, through the data-plane seam | n/a | Busy after 20 s, takeover, or legal hold: 409 with `Retry-After` (`utils/other/account_gate_http.py:13`), which the app retries |
+| 2. `conversation_tombstones.record_deletion` (1577, `database/conversation_tombstones.py:120-159`) | Reads `u/conversations/{id}`, creates `u/deleted_conversations/{id}` (an `AlreadyExists` on retry is kept). `purge_chunks` deletes `u/from_segments_chunks/{id}-000` to `-127` in one batch commit. The adapter treats a delete of an absent document as a no-op, as Firestore does | n/a | Adapter error: 500. The tombstone is committed first, and a retry runs the step again |
+| 2a. `purge_batch_owner(uid, conversation_id=…)` (`database/batch_pipeline_purge.py:161-218`), called from `record_deletion` | Data-plane seam. Checks the tombstone, then for `batch_pipeline_prod` and `batch_pipeline_dev` pages `owner_key ==` over `jobs`, `results`, `artifacts`, `projections`, `intakes`, `shadow_jobs`, `coalesce_groups`, `coalesce_sources` and `coalesce_heads`, plus the `artifacts` `owner_id ==` fallback: 20 equality queries with `start_after` and `limit(100)` | Batch admission is off and no port path writes these collections, so every query returns no rows. `delete_batch_object` is never called, and `BUCKET_BATCH_PIPELINE` is never read. `purge_jobstore_owner` and `mirror_refresh` return at once, because `BATCH_JOBSTORE_MODE` is unset (`database/jobstore/dual_store.py:742-752`) | Adapter error: 500, retried as step 2 |
+| 3. `delete_owner_prompt_embedding_cache` (1579, `utils/other/storage.py:1870`) | `BUCKET_PRIVATE_CLOUD_SYNC` is set, so this is one adapter DeleteObject of `audio/{uid}/{cid}/owner-prompt-embeddings.v1.enc` under the per-object lock. A HEAD 404 becomes `NotFound`, which the helper ignores | n/a | S3 error or lock timeout: 500 |
+| 4. Memory retraction: `retraction_can_be_skipped`, then `retract_conversation_memories` (1587-1610) | `u/memory_items`, `u/memory_operations` and the canonical ledger documents, through the route's `db` client | n/a | `ConversationReplacementConflictError`: 503. Gate errors: 409 |
+| 5. Linked action items (1612-1628) | Read, then delete, `u/action_items` for the conversation. For each open dated item, `sync_action_item_reminder` calls `_send_to_user` (`utils/notifications.py:246`), which reads `account_deletions/{uid}` and the user's tokens | Push is cut, no token is stored, so `_send_to_user` returns 0 before any FCM call. `delete_action_item_vectors_batch` returns at `index is None` (`database/vector_db.py:1215`) | Adapter error: 500. The reminder call is not wrapped, but with no tokens it reaches no provider |
+| 6. Canonical snapshot and audio task (1632-1640) | `BUCKET_CANONICAL_AUDIO` is unset, so no `sync_merged_from` read here. `delete_privacy_conversation_audio` is queued as a background task | n/a | Raises only after the 204 |
+| 7. `delete_conversation_screen_frames` (1650, `utils/screen_frames/store.py:54`) | Reads `u/conversations/{id}/screen_frames` and deletes its documents | The `screen_frames` router is cut and nothing writes that subcollection, so it is empty and no storage call is made. `BUCKET_SCREEN_FRAMES` would matter only for an existing frame | Adapter error: 500 |
+| 8a. Frame evidence inventory (`services/conversation_frame_evidence.py:58-68`) | `u/conversations/{id}/photos` storage ids and `frame_requests` storage ids, then `persist_conversation_frame_deletion_outbox` | `frame_requests` is cut and the necklace has no camera, so both lists are empty and the outbox write loops zero times. The pixel-delete loop (81-86) never reaches the unset `BUCKET_FRAME_REQUESTS*` | Adapter error: 500 |
+| 8b. Raw inventory: `get_conversation_raw_snapshot` (71-75) | `u/conversations/{id}`, read for `sync_merged_from` donors | n/a | Any error becomes `LakeFetchError`: 503 "Conversation storage deletion is busy, please retry" |
+| 8c. Lake teardown: `lake_wipe.purge_conversation_lake_objects` (`utils/other/lake_wipe.py:43-74`) for the conversation and each donor | Data-plane seam. `_fence_conversation_uploads` runs a transaction on `u/deleted_conversations/{id}`: it exists after step 2, and for a donor it is created. `delete_entity_upload_candidates` (`utils/other/object_lake.py:590-635`) then runs one key-range query on `lake_upload_candidates` for its only data class (`key >= v1/spaces/{uid}/transcript/{id}/` and `<` its successor) | `BUCKET_OBJECT_LAKE` is unset, so `delete_space_entity` is skipped. The candidate purge still runs, as upstream requires ("An absent bucket must not strand existing owner-derived Firestore intents", `lake_wipe.py:37`). No lake writer is admitted (`write_admitted`, `config/object_lake.py:72-81`), so every query is empty, and no storage, resumable-session or KMS call is made | Any adapter error becomes `LakeFetchError`: a retryable 503, not an inert cut. The app shows a failed delete, and the user's retry runs the chain again |
+| 8d. `delete_conversation_with_sync_sources` (`utils/conversations/merge_conversations.py:929-975`) | Donor branch below. Then `conversations_db.delete_conversation` (`database/conversations.py:2594`): `speaker_auto_enroll.retract_conversation` (a `u/people` transaction under `external_write_fence`), `leave_capture_group`, every subcollection through `list_collection_ids` and a recursive delete, the row itself, `stop_quiet_check_for_conversation` (`conversation_finalization_jobs`) and `u/transcript_corrections/{id}`. Then `record_survivor_deleted` (a metric that never raises) and the folder count refresh (`u/folders`, errors logged) | `processing_backlog.remove` is skipped, because STT cap dispatch is off | Adapter error: 500 |
+| 8e. Frame-request rows: `delete_frame_requests_for_conversation` (87) | `frame_requests` rows for the conversation (none) | Cut as 8a | Adapter error: 500 |
+| 9. Vectors (1657-1658) | `delete_vector` returns at `index is None` (`vector_db.py:328`). `delete_transcript_chunk_vectors` returns before `_account_external_data_write` touches Firestore (`vector_db.py:73-74`, 1375) | Pinecone cut | none |
+| 10. `record_product_event`, then 204 | Best-effort in-process metric (`utils/product_metrics.py:235`) | n/a | none |
+
+**Donor branch** (a survivor of a merge or sync bridge whose row lists
+`sync_merged_from`), inside step 8d, for each donor:
+
+1. `record_deletion(donor)`: steps 2 and 2a again. An exception is logged and
+   the donor is still purged (`merge_conversations.py:952-955`).
+2. `_delete_conversation_and_related_data(donor, purge_sync_sources=False)`
+   (978): memory retraction (raises, so 500), linked action items with
+   reminders and vectors (step 5; errors logged), `delete_conversation_photos`,
+   and `delete_conversation_audio_files(uid, donor)`. This last call is
+   synchronous: the S3 prefix purges, including the multipart drain, run
+   before the 204, and their errors are logged. Then `delete_vector` and a raw
+   `delete_conversation`.
+
+The donors' lake candidates are fenced and checked in step 8c.
+
+Rejected: short-circuiting steps 2a and 8c when `BUCKET_BATCH_PIPELINE` or
+`BUCKET_OBJECT_LAKE` is unset. Their rows are Firestore rows that can exist
+without the bucket, and upstream keeps both purges running for that reason. A
+no-op would also make a later enablement inherit an erasure that skips them. At
+one user the cost is 21 empty indexed queries and one 128-delete batch for
+the conversation and for each donor.
+
+**Adapter requirements this chain adds.** Equality `FieldFilter` with
+`start_after` and `limit`, two range filters on one field, a transactional
+`create`, `list_collection_ids` under a document, and a batch delete of absent
+documents. All are in the RPC list under "Adapter shape". Each queried field
+also needs an expression index: `owner_key` and `owner_id` on the batch
+collections, and `key` on `lake_upload_candidates`.
+
+**Sibling paths that reuse the chain:**
+
+- Merge (`POST /v1/conversations/merge`): the job deletes each source with
+  `_delete_conversation_and_related_data(source, merged_into=new)`
+  (`merge_conversations.py:464`), and recovery uses `delete_merged_source`
+  (1194). That is the donor branch, with `merged_into` set, so an audio purge
+  failure raises and the job's recovery owns the retry. It also runs
+  `delete_conversation_with_sync_sources` for the source's own donors, which
+  repeats steps 2 and 2a for each. It does not call steps 7 or 8c.
+- `erase_accepted_conversation` (`conversations.py:1544`): reached only when
+  `accepts_conversation_deletes()` is true, so not in the port.
+- `routers/developer.py:2521-2530` repeats steps 2 and 8. The `developer`
+  router is cut.
+- `retract_sync_bridge_source` (`merge_conversations.py:919`) uses
+  `retain_capture=True` and returns before photos, audio and the lake.
+
+**Tests** (the conversations card), with the port's environment against the
+adapter and moto S3:
+
+- A conversation with memories, two linked action items (one open and dated),
+  a staged `from_segments_chunks` row, an owner prompt embedding object, a
+  `transcript_corrections` row, and one merge donor. The delete answers 204.
+  Assert that the tombstone, both rows and the donor row, the chunk row and the
+  embedding object are gone, that no FCM, Pinecone, KMS or GCS call was made,
+  and that the batch and lake queries ran and returned nothing.
+- The same delete with `BUCKET_BATCH_PIPELINE` and `BUCKET_OBJECT_LAKE` unset,
+  and with two seeded rows for the conversation: a `batch_pipeline_prod_jobs`
+  row with no object reference, and a `lake_upload_candidates` row with no
+  pending attempt whose recorded bucket is a moto bucket holding its object.
+  Assert that the delete answers 204, that the batch row is erased, and that
+  the candidate's object and row are both gone. This pins that the unset
+  buckets do not skip these purges.
+- Fault injection, one run each: an adapter `ServiceUnavailable` on the
+  `lake_upload_candidates` query answers 503, and on the raw snapshot read
+  answers 503. A held gate answers 409 after 20 s. A retry after each answers
+  204.
+- A merge job over two sources, one with a sync donor. Assert that each source
+  and donor goes through the donor branch and that the donor's tombstone
+  exists.
 
 ### Playback audio: inline cold build
 
