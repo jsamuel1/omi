@@ -60,7 +60,7 @@ whether `database/ports/` or `database/cells/` already provides the seam.
 | Firebase Auth (ID token verify) | Cognito access token, verified with PyJWT 2.15.1 `PyJWKClient` against the pool JWKS, with failures raised as provider-neutral types (see "Verification failures") | Cognito ID token (carries no `client_id` claim and is meant for the client, not resource servers) | `utils/other/endpoints.py::verify_token` (143), `_verify_ws_auth` (390), `dependencies.py::get_current_user_id` (64), and the other boundaries under "Every direct auth boundary"; new `utils/other/auth_tokens.py` | No |
 | Firebase Admin user lookup | `cognito-idp:AdminGetUser(Username=sub)` behind a normalizing adapter that returns the Firebase `UserRecord` attribute shape (see "User lookup adapter") | `ListUsers` with a `sub` filter (needs a second permission, returns a list to page and disambiguate) | `database/auth.py::_firebase_get_user` (line 13), plus the raw `auth.get_user` sites listed in "User lookup adapter" | No |
 | Firebase custom-token sign-in (`/v1/auth/*`, Google and Apple) | Cut. Cognito hosted UI with PKCE replaces it | Federating Google and Apple IdPs into the pool now (the pool has COGNITO as its only IdP, and the owner admin-creates users) | `routers/auth.py` stops being called by the client | No |
-| GCS buckets | S3, one bucket per `BUCKET_*` env var, behind a new `S3StorageClient` | One shared bucket with prefixes (breaks per-bucket lifecycle and IAM scoping that the env-var split already implies) | `utils/other/local_storage.py::create_storage_client` (line 348), plus direct `google.cloud.storage` importers listed below | No |
+| GCS buckets | S3, one bucket per `BUCKET_*` env var, behind a new `S3StorageClient` that carries generation and metageneration itself (see "Object storage: S3 identity, fences and erasure guards") | One shared bucket with prefixes (breaks per-bucket lifecycle and IAM scoping that the env-var split already implies) | `utils/other/local_storage.py::create_storage_client` (line 348), plus direct `google.cloud.storage` importers listed below. Provider checks on erasure paths: `utils/other/storage.py` `_uses_real_gcs_bucket` (160) and `get_canonical_audio_bucket` (2653) | No |
 | Cloud Tasks (durable listen-finalization dispatch) | A new `LISTEN_FINALIZATION_DISPATCH_MODE=in_process` mode: a bounded asyncio dispatcher in the backend container runs the existing worker handler. The durable job rows and the existing startup and periodic reconcilers are the recovery owner (see "Durable finalization") | SQS plus an in-task consumer (extra queue, DLQ and IAM, but the consumer dies with the same task, so it protects nothing the durable rows do not). Inline pusher dispatch (disables every durable recovery path). Step Functions (a workflow engine for a single wake message). Lambda workers (15-minute limit is below the 1500 s dispatch deadline plus retries) | `utils/cloud_tasks.py` `is_listen_finalization_dispatch_enabled` (328), `is_listen_finalization_dispatch_configured` (341), `is_listen_finalization_tasks_configured` (346), `enqueue_listen_finalization_job` (649); `routers/conversation_finalization.py::run_listen_finalization_job` (106) | No |
 | Memorystore / Redis Cloud | ElastiCache for Valkey, node-based, `cache.t4g.micro`, cluster mode disabled | ElastiCache Serverless (cluster-mode only; the code uses 19 `r.eval`, 12 `register_script`, 6 pipelines and 2 `mget`, which risk CROSSSLOT) | `database/redis_connection.py` gains `redis_tls_kwargs()` and a `REDIS_DB_TLS` switch, and every production constructor routes through it (see "Valkey: TLS on every client") | No |
 | Soniox / Modulate streaming STT | Amazon Transcribe streaming over a raw SigV4 WebSocket on Python 3.11, as a new `transcribe` provider and `TranscribeStreamingSocket(STTSocket)` | Self-hosted Parakeet on GPU (GPU cost floor for one user) | The closed STT policy seams listed under "STT: seam contract" | No |
@@ -3128,8 +3128,7 @@ SSE-S3, public access blocked):
 
 | Env var | Bucket | MVP use |
 | --- | --- | --- |
-| `BUCKET_PRIVATE_CLOUD_SYNC` | `omi-private-cloud-sync-717494614307-apse2` | live audio archive (private cloud sync defaults on) |
-| `BUCKET_CANONICAL_AUDIO` | `omi-canonical-audio-717494614307-apse2` | canonical audio for finalization |
+| `BUCKET_PRIVATE_CLOUD_SYNC` | `omi-private-cloud-sync-717494614307-apse2` | live audio archive (private cloud sync defaults on) and the merged playback cache `merged/` (see "Playback audio: inline cold build") |
 | `BUCKET_AUDIO_DERIVED` | `omi-audio-derived-717494614307-apse2` | derived audio artifacts |
 | `BUCKET_SPEECH_PROFILES` | `omi-speech-profiles-717494614307-apse2` | `GET /v3/speech-profile` existence check |
 | `BUCKET_CHAT_FILES` | `omi-chat-files-717494614307-apse2` | chat attachments, filmstrips and thumbnails, all under `{uid}/` and served only through owner-checked routes (see "Private chat thumbnails") |
@@ -3142,12 +3141,24 @@ Other `BUCKET_*` variables (`BUCKET_BATCH_PIPELINE`, `BUCKET_SCREEN_FRAMES`,
 unset for MVP. Leaving a bucket unset does not remove its routes. Every route
 that reads one of these buckets is also removed by a cut switch: `screen_frames`
 for screenshots, `frame_requests` for photo images, and `apps` for thumbnails
-and logos.
+and logos. `BUCKET_CANONICAL_AUDIO` also stays unset, for a different reason:
+no MVP path writes it, and its erasure guard is ported but not exercised (see
+"Canonical audio: unset for MVP, guard ported").
 
-GCS semantics in the S3 client: `if_generation_match=0` becomes
-`If-None-Match: *`. Other generation preconditions become `If-Match` on the
-ETag plus a metadata counter, which is a correctness risk to test. Resumable
-uploads become multipart uploads.
+**Lifecycle rules.** These carry the ceilings in
+`deploy/storage-lifecycle/retention_contract.json`. Without them, S3 keeps the
+objects forever, because the `expires_at` metadata only stops the code from
+serving an object.
+
+| Bucket | Rule |
+| --- | --- |
+| `omi-private-cloud-sync-…` | `merged/` expire after 3 days, `playback/` after 30 days |
+| `omi-audio-derived-…` | `merged/` expire after 3 days, `playback/` after 30 days |
+| every `omi-*` bucket | `AbortIncompleteMultipartUpload` after 1 day |
+
+Resumable uploads become multipart uploads. The GCS generation and
+metageneration preconditions, listing metadata and bucket posture checks are
+mapped in "Object storage: S3 identity, fences and erasure guards".
 
 **No public object URLs.** Every bucket blocks public access, so no storage
 helper may return an object's bare URL to a client. `blob.public_url`,
@@ -3193,6 +3204,304 @@ its cache TTL both end before then.
 | `omi/valkey-auth` | `REDIS_DB_PASSWORD` (the AUTH token, sent as user `default`) |
 | RDS-managed master secret for `omi-aurora` | Postgres DSN for the adapter, `CELLS_PG_DSN`, `JOBSTORE_PG_*`, each with `sslmode=verify-full` |
 | `omi/github-token` (optional) | `GITHUB_TOKEN` for firmware release reads |
+
+### Object storage: S3 identity, fences and erasure guards
+
+The retained storage code relies on four GCS facts that S3 does not provide:
+server-checked generation and metageneration, metadata in listings, a
+module-name test for a real bucket, and the posture checks on the canonical
+bucket. Each of them sits on a write-fence or erasure path that the MVP keeps.
+
+#### Object identity: generation and metageneration
+
+GCS gives every object write a new `generation` and every metadata change a
+new `metageneration`, and checks both in the same request. The retained code
+depends on this:
+
+- `audio_packs` reads, rewrites and deletes source, pack and manifest objects
+  under `if_generation_match` (`utils/other/audio_packs.py:45-46`, 87-88,
+  105-116, 151-228, 268-321).
+- `archive_capture_bytes` creates under `if_generation_match=0`, then erases
+  the generation it just wrote if a deletion intent arrived during the write
+  (`storage.py:2543-2566`).
+- `link_archive_captures` (2620-2645) patches `conversation_ids` under
+  `if_metageneration_match`. `link_conversations` (`audio_packs.py:315-321`)
+  patches capture metadata.
+- `delete_owner_bucket_prefix` deletes each listed object under both
+  preconditions (`database/account_deletion_operational_holds.py:47-66`).
+
+S3 has no such counters. Its only object precondition is the ETag:
+`If-Match` and `If-None-Match` on GetObject, HeadObject, PutObject and
+DeleteObject, and `CopySourceIfMatch` plus `IfMatch` on CopyObject (the
+`IfMatch` members in the botocore S3 service model). An ETag reflects content,
+not metadata ([S3 Object API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html)).
+So `If-Match` alone cannot fence a replacement that has the same bytes, such as
+a retried upload or a re-archived identical capture. It cannot fence a metadata
+patch either, because that patch is an in-place CopyObject that keeps the
+ETag. Two concurrent `link_archive_captures` calls would both pass and lose
+one conversation link.
+
+The `S3StorageClient` (`utils/other/s3_storage.py`, new) therefore mints and
+checks the identity itself:
+
+- **Minting.** Every PutObject and CompleteMultipartUpload sets
+  `x-amz-meta-omi-generation` to a fresh random positive 63-bit integer
+  (`secrets.randbits(63) or 1`), `x-amz-meta-omi-metageneration=1` and
+  `x-amz-meta-omi-created` (ISO 8601). A metadata patch is a CopyObject onto
+  the same key with `MetadataDirective=REPLACE`, the same content type and
+  storage class, the same `omi-generation` and `omi-created`, and
+  `omi-metageneration` plus one. Caller metadata keys that start with `omi-`
+  are refused. `Blob.generation`, `metageneration`, `time_created` and
+  `metadata` come from HeadObject or GetObject response headers.
+  `time_created` reads `omi-created`, because S3 `LastModified` resets on
+  every copy.
+- **Create-only.** `if_generation_match=0` becomes PutObject
+  `If-None-Match: *`. This is exact.
+- **Guarded read.** `download_as_bytes(if_generation_match=G)`, or a read of
+  `Blob(name, generation=G)`, is one GetObject. The adapter compares the
+  response's `omi-generation` with G before it returns the body, and raises
+  `PreconditionFailed` on a mismatch. The body and the headers come from one
+  response, so the check is exact and needs no lock.
+- **Mutation.** Every PutObject overwrite, CopyObject patch and DeleteObject
+  runs inside a per-object lock, conditional or not. The lock is a short Aurora
+  transaction: `SET LOCAL lock_timeout = '5s'`, then
+  `SELECT pg_advisory_xact_lock(hashtextextended('<bucket>/<key>', 0))`.
+  Inside it the adapter sends HeadObject and compares `omi-generation` and
+  `omi-metageneration` with any `if_generation_match`,
+  `if_metageneration_match` or `if_generation_not_match`. It then sends the S3
+  call with `If-Match` set to that HEAD's ETag. A 412 becomes
+  `PreconditionFailed`, a 404 (at HEAD or at the call) becomes `NotFound`, and a
+  lock timeout becomes `ServiceUnavailable`, which callers already retry. The
+  transaction commits after the S3 response.
+
+This holds because every writer goes through the adapter. Each `omi-*` bucket
+policy denies `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`
+to every principal except `omi-task-role`. With all adapter mutations of one
+key serialized, no write can land between the HEAD and the conditional call,
+so the HEAD's `omi-generation` and `omi-metageneration` describe the object
+that call acts on. The ETag `If-Match` is the backstop against an out-of-band
+content change. Lifecycle expiration is the only other deleter. A later call
+then gets 404 or 412, which the callers already handle. The lock covers one key,
+so different keys never contend. At one user the cost is one Aurora round trip
+per object mutation.
+
+Rejected alternatives:
+
+- ETag-only `If-Match`. It loses metadata updates and cannot tell a same-bytes
+  replacement apart, as above.
+- Bucket versioning with `VersionId` as the generation. An overwrite keeps the
+  old version, so a pack rewrite during erasure would retain the erased bytes
+  as a noncurrent version. Upstream's erasure contract requires versioning off.
+- A Valkey lock. It has no transaction scope, a crashed holder keeps it until
+  its TTL, and Valkey is not durable.
+
+#### Owner write fence and owner purge
+
+`_uses_real_gcs_bucket` (`storage.py:160`) decides by module name whether a
+bucket is real. An `S3Bucket` does not come from `google.cloud.storage`, so
+without a change both of the following would silently weaken the
+account-deletion fence for every S3 bucket:
+
+- `owner_storage_write_gate` (174) would yield without calling
+  `external_write_fence` (`database/legal_holds.py:906`, which reads
+  `account_deletions/{uid}` and `legal_hold_deletion_gates/{uid}`).
+- `_delete_owner_bucket_prefix` (206) would pass `real_gcs=False`, so the purge
+  would skip version listing and delete unconditionally.
+
+The port renames the function `_uses_real_object_store_bucket` and returns true
+for `google.cloud.storage` buckets and for `utils.other.s3_storage.S3Bucket`.
+Test fakes stay hermetic, as today. `delete_owner_bucket_prefix` keeps its
+body, and the adapter maps what it calls:
+
+- `list_blobs(versions=True)` becomes ListObjectVersions over the prefix. A
+  bucket that ever had versioning on cannot hide noncurrent versions or delete
+  markers from the purge or from its post-purge re-list. Each version's
+  `delete(if_generation_match=…, if_metageneration_match=…)` deletes by
+  `VersionId` under the lock above. With versioning never enabled, every
+  `VersionId` is `null`.
+- Before listing, the adapter's prefix purge lists `ListMultipartUploads`
+  under the prefix and aborts each upload. Incomplete multipart parts hold bytes
+  that no object listing shows, so an upload that account deletion interrupts
+  would otherwise survive it. The bucket lifecycle rule above is the backstop.
+- `assert_no_protected_object_hold` reads GCS hold fields. The adapter fills
+  `event_based_hold` from `ObjectLockLegalHoldStatus == 'ON'`,
+  `retention.mode` and `retain_until_time` from `ObjectLockMode` and
+  `ObjectLockRetainUntilDate`, and sets `temporary_hold=False`. No `omi-*`
+  bucket enables Object Lock, so the check passes, but it reads real fields
+  instead of attributes that never exist.
+
+#### Listings carry no metadata
+
+A GCS listing returns each object's metadata and generation. ListObjectsV2
+returns only key, size, ETag, `LastModified` and storage class. Retained
+callers read metadata from listings:
+
+- The linked-original filter in `delete_conversation_audio_files`
+  (`storage.py:1262-1270`) reads `conversation_id` and `conversation_ids` to
+  pick the `raw-sync/` and `raw-mobile-batch/` originals to erase.
+- `list_packs` (`raw_audio_read.py:49-95`) reads the capture clock, codec and
+  generation for playback.
+- `list_audio_chunks` with `source_metadata` (`storage.py:1219-1222`).
+- The `audio_packs` source filters (`audio_packs.py:182-190`, 315-321).
+
+With empty listing metadata, the erasure filter would match no linked original,
+and the conversation's original audio would survive a cascade delete without
+any error. The adapter's `list_blobs` therefore sends HeadObject for each key
+before it yields the blob, page by page, with at most 8 HEADs in flight per
+listing. It skips a key whose HEAD answers 404, which is what a GCS listing
+taken a moment later would show.
+
+#### Canonical audio: unset for MVP, guard ported
+
+**Decision.** `BUCKET_CANONICAL_AUDIO` stays unset for MVP. Upstream
+production has not provisioned it either
+(`deploy/storage-lifecycle/retention_contract.json:117-123`, "not
+provisioned"; `deploy/storage-lifecycle/FORWARD.md` is a "review proposal; not
+applied"). No in-tree writer creates canonical objects. `audio_packs` is
+reached only by `delete_conversation`, `link_conversations` and the account
+purge, and the packer `scripts/pack_canonical_audio.py` that `FORWARD.md`
+names is not in the tree. With the variable unset, all three retained callers
+skip the canonical branch:
+
+- The cascade delete takes no `sync_merged_from` snapshot
+  (`routers/conversations.py:1632`), and `delete_privacy_conversation_audio`
+  (`storage.py:2675`) goes straight to `delete_conversation_audio_files`.
+- A merge donor skips `link_conversations` (`storage.py:1247`).
+- The account purge skips the bucket (`storage.py:265`, `if not bucket_name`).
+
+Rejected: provisioning a Sydney canonical bucket now. It would add an erasure
+dependency, and a background failure after a 200 DELETE if misconfigured, for a
+bucket that nothing writes.
+
+**Guard port.** Setting the variable later must neither fail nor weaken the
+upstream checks. `get_canonical_audio_bucket` (`storage.py:2653`) requires
+location `us-central1`, versioning off and soft delete off. An S3 bucket has no
+`soft_delete_policy` and is not in `us-central1`, so it would raise on every
+call. In a cascade delete that happens in the background task after the
+route has answered 200, before `audio_packs.delete_conversation` and before
+the private and derived purge. The port keeps the GCS branch verbatim and adds
+an `S3Bucket` branch that calls `bucket.erasure_posture()`. Every call in it
+passes `ExpectedBucketOwner=717494614307`.
+
+| Upstream check | S3 check |
+| --- | --- |
+| Name set, and not `BUCKET_PRIVATE_CLOUD_SYNC` | Unchanged, and also not equal to any other configured `BUCKET_*` |
+| Location `us-central1` | `GetBucketLocation` answers `ap-southeast-2`, a code constant for the fork rather than an env var |
+| Versioning off | `GetBucketVersioning` returns no `Status`, so versioning was never enabled. `Suspended` also refuses, because a suspended bucket can still hold noncurrent versions |
+| Soft delete off | `GetObjectLockConfiguration` answers `ObjectLockConfigurationNotFoundError` (no retention lock), and `GetBucketReplication` answers `ReplicationConfigurationNotFoundError` (no copy outside erasure) |
+
+Any other answer, `AccessDenied` included, raises and is not cached. A pass is
+cached for 300 s, as upstream. The task role gains `s3:GetBucketLocation`,
+`s3:GetBucketVersioning`, `s3:GetBucketObjectLockConfiguration` and
+`s3:GetReplicationConfiguration` on that bucket only. When the variable is set,
+lifespan startup calls the validator once and fails the boot on any error, so
+a misconfigured bucket fails the deploy rather than a cleanup after a 200
+DELETE.
+
+**Tests** (the storage card):
+
+- MVP configuration, against Sydney S3 buckets (moto for unit tests, and once
+  against the deployed `omi-*` buckets): a conversation with `chunks/`,
+  `audio/`, `merged/`, `playback/`, `raw-live/` and `audio-outbox/` objects in
+  both `BUCKET_PRIVATE_CLOUD_SYNC` and `BUCKET_AUDIO_DERIVED`, plus a linked
+  `raw-sync/` original whose link exists only in object metadata. Run
+  `DELETE /v1/conversations/{id}?cascade=true`, then drain the background task.
+  Assert that it completes without raising and that every one of those
+  objects is gone, including the linked original and an aborted multipart
+  upload under `merged/`. Assert that an unrelated conversation's objects
+  survive.
+- Canonical configured on a Sydney bucket with no versioning, Object Lock or
+  replication: the validator passes. Seed a source, a pack and its manifest
+  for the conversation plus an unaffected capture, then run the same cascade
+  delete. Assert that `audio_packs.delete_conversation` erases the affected
+  source, rewrites the pack, publishes a `complete` manifest whose
+  `pack_generation` equals the rewritten pack's `omi-generation`, and keeps
+  the unaffected capture. Assert that the private and derived purge then runs.
+- Negative posture cases, each raising before any object call: region
+  `us-east-1`, versioning `Enabled`, versioning `Suspended`, an Object Lock
+  configuration, a replication configuration, `AccessDenied` on any check, and
+  a name equal to `BUCKET_PRIVATE_CLOUD_SYNC` or `BUCKET_AUDIO_DERIVED`. Startup
+  with any of them fails.
+- Identity: a same-bytes overwrite between a reader's HEAD and its
+  `if_generation_match` read raises `PreconditionFailed`. Two concurrent
+  `link_archive_captures` calls both land, and the object ends with both
+  conversation ids and `omi-metageneration=3`. A delete under a stale
+  `if_metageneration_match` refuses. `owner_storage_write_gate` calls
+  `external_write_fence` for an `S3Bucket` and not for a test fake.
+
+### Playback audio: inline cold build
+
+`AUDIO_MERGE_DISPATCH_MODE` stays unset, which selects `inline`
+(`utils/cloud_tasks.py:162-163`). The rejected `cloud_tasks` mode enqueues
+`enqueue_conversation_audio_merge` to Cloud Tasks and serves only prebuilt
+artifacts (`utils/sync/playback.py:261-336`, 424-445). The port has no Cloud
+Tasks. `AUDIO_ARCHIVE_REGIONAL_CACHE_ENABLED` stays unset (false), so
+`audio_archive.regional_bucket` (`config/audio_archive.py:97`) returns
+`BUCKET_PRIVATE_CLOUD_SYNC` for the merged cache.
+
+Both retained routes first load `u/conversations/{id}` (404 when deleted, 402
+when locked, `routers/sync.py:462-505`). Neither route only signs a URL:
+
+- **`POST /precache`** (`precache_audio_files`, `playback.py:157-181`) submits
+  one job to `postprocess_executor` and answers `{"status": "started"}` at
+  once, or `no_audio`. The job runs `precache_audio_file` for each file on
+  `storage_executor`, with at most 4 at a time (`_PRECACHE_FILE_SEM`,
+  `storage.py:95`).
+- **`GET /urls`** (`_get_audio_urls_inline`, `playback.py:340-406`) asks
+  `get_merged_audio_signed_url` for each file. It builds the first file that
+  misses inline on the request thread (`caller='sync_urls_first'`) and signs
+  it. Every later miss is answered `pending` and built on
+  `postprocess_executor`. The response is `{"audio_files": [...]}` with no
+  `conversation_audio` and no `poll_after_ms`. The client re-polls every 3 s
+  inside its 90 s player budget (`widgets/conversation_bottom_bar.dart:503-509`)
+  or 60 s download budget (`services/audio_download_service.dart:36-48`).
+
+The cold build for one file (`get_or_create_merged_audio`,
+`storage.py:1645-1741`):
+
+1. **Coalescing.** `coalesce_rebuild` (`utils/other/audio_singleflight.py`,
+   `COALESCE` always admitted) joins concurrent builds of the same key in this
+   process.
+2. **Cache check.** HeadObject `merged/{uid}/{cid}/{file}.wav`. A hit has an
+   unexpired `expires_at` in its metadata.
+3. **Sources.** `download_audio_chunks_and_merge` (1369) calls
+   `list_audio_chunks`. That lists `chunks/{uid}/{cid}/` in
+   `BUCKET_PRIVATE_CLOUD_SYNC`, the same prefix in `BUCKET_AUDIO_DERIVED`
+   (1203-1210, set and distinct here), and the `raw-live/{uid}/{cid}/` packs
+   (`list_packs`, archive `READ` on by default). Each listed key is HEADed by
+   the adapter (see "Listings carry no metadata").
+4. **Decode.** Bounded downloads, decoded by extension
+   (`download_and_decode_chunk_blob`, 1273). `.enc` chunks decrypt with the
+   per-uid key derived from `ENCRYPTION_SECRET`. Raw packs go through
+   `read_pack`, which checks the `sha256` metadata. The PCM is merged with gap
+   fill, then `pcm_to_wav`.
+5. **Write.** `_upload_to_cache` runs inline (`COALESCE` admitted). It sets
+   metadata `expires_at` (now plus 3 days) and `audio_file_id`, and writes
+   inside `owner_storage_write_gate`. On S3 that gate now calls
+   `external_write_fence`, which reads `account_deletions/{uid}` and
+   `legal_hold_deletion_gates/{uid}` in Aurora. The PutObject runs under the
+   per-object lock and gets a fresh `omi-generation`. An upload failure is
+   logged, not raised. The signer then finds no object and the file stays
+   `pending`.
+6. **Sign.** `_get_signed_url` (2284) checks the Valkey URL cache
+   (`get_cached_signed_url`), presigns with the task role at the capped
+   lifetime (see "Presigned URLs"), and stores the URL with
+   `cache_signed_url`.
+
+A build that finds no chunks raises `FileNotFoundError`. `precache_audio_file`
+logs it, and the file stays `pending` until the client's budget runs out. The
+lifecycle rule on `merged/` (3 days) removes the cache objects that
+`expires_at` only stops the code from serving.
+
+**Tests** (the storage card): with an empty `merged/` prefix and seeded
+`chunks/` objects (one `.enc`) plus one `raw-live/` pack, `GET /urls` returns
+the first file `cached` with a presigned S3 URL. The merged WAV exists with
+`expires_at` and `omi-generation`, and the URL is in Valkey. The second file
+is `pending` and is cached after the executor drains. `POST /precache` on the
+same empty cache answers `started`, and afterwards every file's WAV exists.
+A second `GET /urls` then answers every file `cached` without listing chunks.
+An account deletion in progress makes the write refuse and leaves the file
+`pending`.
 
 ### Durable finalization
 
@@ -3382,6 +3691,11 @@ same gap. None is on the MVP path in `in_process` mode:
   non-production builds (`config/episodes.py:18-25`). Setting both channels
   gives the fork's debug and release builds the same Home episode UI.
   `EPISODES_ENABLED` stays unset (on).
+- `AUDIO_MERGE_DISPATCH_MODE` unset (`inline`) and
+  `AUDIO_ARCHIVE_REGIONAL_CACHE_ENABLED` unset (false). See "Playback audio:
+  inline cold build".
+- `BUCKET_CANONICAL_AUDIO` unset. See "Canonical audio: unset for MVP, guard
+  ported".
 - `REVIEW_SURFACE_MODE` and `DREAM_AGENT_ENABLED` stay at their defaults (off).
   Their routers are also removed by `OMI_DISABLED_ROUTERS`, so the 404 the
   client reads as "Review off" does not depend on the flag.
@@ -3577,6 +3891,8 @@ and that no "Upload stalled" row is raised after the silence threshold.
   `omi://` scheme collision. Fargate memory headroom with two containers. Any
   new Redis constructor that bypasses `redis_tls_kwargs` (the guard test
   catches it) and any new storage helper that returns a bare object URL.
+  Any new storage caller that writes S3 without the adapter, because the
+  per-object lock and `omi-generation` hold only when every writer uses it.
 - **Upstream drift.** New upstream Firestore features reach the fork through
   the adapter. A feature the adapter does not implement fails loudly at the
   transport rather than silently.
