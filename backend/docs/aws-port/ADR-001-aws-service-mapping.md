@@ -1393,12 +1393,34 @@ New packages and the image that reaches each one:
 
 | Package | Reached from | `requirements.txt` | `pusher/requirements.txt` |
 | --- | --- | --- | --- |
-| `boto3`, `botocore` | S3 storage client, Cognito `AdminGetUser`, Transcribe socket and presigning, Secrets Manager reads | add | add. Pusher reaches the storage client during finalization, and `validate_streaming_stt_env` at startup |
+| `boto3==1.44.15`, `botocore==1.44.15` (no `[crt]` extra) | S3 storage client, Cognito `AdminGetUser`, Transcribe socket and presigning, Secrets Manager reads | add | add. Pusher reaches the storage client during finalization, and `validate_streaming_stt_env` at startup. The pin matters: its S3 model has every request member the adapter sends (`IfMatch` and `IfNoneMatch` on PutObject, CopyObject, GetObject and HeadObject, `IfMatch` on DeleteObject, `CopySourceIfMatch`, `ChecksumCRC32C`, `ChecksumMode`, `ExpectedBucketOwner`), and botocore rejects an unknown member before sending. It co-resolves with `langchain-aws`, `anthropic[bedrock]` and `moto[s3]==5.2.6` |
+| `google-crc32c` | The S3 adapter's `ChecksumCRC32C` on every PutObject (see "Checksums" under "Object identity") | change `google-crc32c==1.5.0` (`requirements.txt:67`) to `google-crc32c==1.7.1` | add `google-crc32c==1.7.1`. It is in `pusher/pylock.toml` today only as a dependency of `google-cloud-storage`, so a direct pin keeps it when GCS goes |
 | `langchain-aws` | `utils/llm/providers.py` `bedrock` provider and `BedrockEmbeddings` | add | add. Pusher runs `process_conversation`, which calls `get_llm` for the conversation and memory features |
 | `anthropic[bedrock]` extra | `AsyncAnthropicBedrock` in `utils/retrieval/agentic.py` | change `anthropic>=0.52.0` to `anthropic[bedrock]>=0.52.0` | same change. The bare `anthropic` pin is already in both files |
 | `PyJWT` | `verify_token` in `utils/other/endpoints.py` | already pinned (`requirements.txt:173`) | not added. Pusher does not import `endpoints.py`. The closure probe below confirms it |
 | `certifi` | `database/redis_connection.py::redis_tls_kwargs` CA bundle (see "Valkey: TLS on every client") | already pinned (`requirements.txt:23`) | add `certifi==2026.10.18` |
 | `pypdf` | PDF page count in `FileChatTool.upload` (see "Attach contract") | add | add. Pusher's image already carries `chat_file` through `tools/__init__` → `file_tools` (`pusher/requirements.txt:92`), so the import closure reaches it |
+
+`google-crc32c` 1.5.0 imports `pkg_resources` to load its C extension, and
+the locked `setuptools==82.0.1` no longer ships `pkg_resources`, so in both
+images today it falls back to its pure-Python implementation. Measured on
+Python 3.11 x86_64: `google_crc32c.implementation` is `python` with
+`setuptools==82.0.1`, at about 10 MB/s, which is about 12 s of CPU for a
+115 MB merged WAV. 1.7.1 loads the C extension without `pkg_resources`
+(`implementation == 'c'`) and has cp311 wheels for all four lock platforms.
+The `google-resumable-media==2.7.1` bound (`>=1.0,<2.0`) admits it.
+`awscrt` is deliberately not added (see "Checksums").
+
+Test-only: `moto[s3]==5.2.6` goes in `backend/testing/e2e/requirements.txt`,
+beside `fake-firestore` and `fakeredis`. That file feeds `pylock.toml` and the
+macOS and Windows locks, which the backend unit and emulator workflows sync
+(`.github/workflows/backend-checks.yml:83`), and not `pylock.runtime.toml` or
+`pusher/pylock.toml`. It is resolved in the same compile as the `boto3` pin.
+moto 5.2.6 does not keep a client-supplied `ChecksumCRC32C` on PutObject (a
+later HeadObject returns none), accepts a wrong one, and without the optional
+`crc32c` package computes CRC32 where CRC32C is asked
+(`moto/s3/utils.py::compute_checksum`). Checksum assertions therefore run
+against the scripted stub below and the deployed buckets, never against moto.
 
 Every package uses the same pin in both files. `psycopg[binary]==3.2.10`,
 `redis==5.0.8` and `websockets==12.0` are already in both. After editing both
@@ -1416,8 +1438,47 @@ requirement files, run `backend/scripts/update-python-lock.sh`. It regenerates
    when a lock is missing a package.
 3. Extend `tests/unit/test_runtime_image_contracts.py` the way
    `test_pusher_dependency_probe_includes_jsonschema` (361) does: assert that
-   `botocore` and `langchain_aws` are in the pusher contract's
-   `third_party_dependency_modules`.
+   `botocore`, `google_crc32c` and `langchain_aws` are in the pusher
+   contract's `third_party_dependency_modules`.
+4. Run the S3 request probe in each built image, backend and pusher. The
+   step-2 `smoke` command gains a stage for it: `smoke_image`
+   (`runtime_image_contracts.py:812`) reads the host file
+   `backend/scripts/s3_request_probe.py` and runs its source with `-c` inside
+   the image, as the import smoke does (`_docker_run_command`, with
+   `--network=none`), with `/app` on `sys.path`. The pusher image has no
+   `scripts/` directory, so the probe is passed as source rather than run as a
+   module. An import smoke cannot catch the
+   checksum failure, because `MissingDependencyException` is raised while a
+   request is being built. The new `backend/scripts/s3_request_probe.py`
+   builds a real boto3 S3 client with static dummy credentials and
+   `ap-southeast-2`, registers a `before-send` handler that records the
+   prepared request and answers a canned 200, and drives the image's own
+   `S3StorageClient`: `upload_from_string` of a 1 MiB body onto an absent
+   key, a `blob.open('wb')` write of 9 MiB (past the spool's memory
+   threshold), a `copy_blob`, and a HeadObject. It fails unless:
+   - no call raises, `MissingDependencyException` included;
+   - each PutObject carries `x-amz-checksum-crc32c` equal to the base64 of the
+     big-endian CRC32C of the body as sent, computed independently in the
+     probe (with stdlib-only test vectors as a cross-check), and carries no
+     `x-amz-checksum-crc32`, `x-amz-sdk-checksum-algorithm` or
+     `x-amz-trailer` header;
+   - the CopyObject carries `x-amz-checksum-algorithm: CRC32C`, and the
+     HeadObject carries `x-amz-checksum-mode: ENABLED`;
+   - `google_crc32c.implementation == 'c'` and `awscrt` is not importable,
+     so a later lock change that adds CRT, or drops the C extension, fails
+     here rather than in production.
+
+   The same module runs as a unit test on `pylock.toml`. A static test asserts
+   that no production module passes `ChecksumAlgorithm` to `put_object` or
+   `upload_part`.
+5. Bridge equivalence, in the storage card: a scripted S3 stub that stores
+   the supplied `ChecksumCRC32C` and returns it from HeadObject drives the
+   sync-bridge copy twice over the same source. The second copy sends no
+   CopyObject. The same bytes through the GCS client's `crc32c` and through
+   the adapter give the same string. One run against a deployed `omi-*`
+   bucket checks real S3: a PutObject with the adapter's `ChecksumCRC32C`,
+   then a HeadObject with `ChecksumMode=ENABLED`, returns the same value, and
+   a CopyObject with `ChecksumAlgorithm=CRC32C` gives the copy that value too.
 
 ### LLM: Bedrock through `langchain-aws`
 
@@ -3232,10 +3293,10 @@ retained code makes on a storage blob or bucket:
 
 | GCS call | Retained callers | S3 adapter |
 | --- | --- | --- |
-| `upload_from_string` | audio chunks (`storage.py:803`, 816), the merged playback WAV (1731), speaker and owner prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), archive captures (`archive_capture_bytes`, 2543) | One PutObject with `Content-Length` and `ChecksumAlgorithm=CRC32C`, conditioned by "Destination state" below |
+| `upload_from_string` | audio chunks (`storage.py:803`, 816), the merged playback WAV (1731), speaker and owner prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), archive captures (`archive_capture_bytes`, 2543) | One PutObject with `Content-Length` and the adapter-computed `ChecksumCRC32C` (see "Checksums" below), conditioned by "Destination state" below |
 | `upload_from_filename` | `upload_multi_chat_files` (2363), `upload_postprocessing_audio` (483). The other file uploads in `storage.py` write buckets that stay unset | The file is read from disk and sent as one PutObject |
 | `upload_from_file` | `cap_hold.upload_held_audio` (`utils/sync/cap_hold.py:121`), reachable only with STT cap dispatch, which stays off | The stream is read to its end and sent as one PutObject. `chunk_size` is ignored |
-| `blob.open('wb')` | `upload_audio_chunks_batch` (`storage.py:1100-1107`) | A writer that spools into a `SpooledTemporaryFile` (8 MiB in memory, then a temporary file) and sends one PutObject on `close()`, under the same destination rules as `upload_from_string` (create-only when a span sets `if_generation_match=0`, create-or-replace otherwise). An exception inside the `with` block discards the spool and sends nothing, as an unfinished GCS resumable upload leaves no object |
+| `blob.open('wb')` | `upload_audio_chunks_batch` (`storage.py:1100-1107`) | A writer that spools into a `SpooledTemporaryFile` (8 MiB in memory, then a temporary file), feeds every written chunk to a `google_crc32c.Checksum`, and sends one PutObject on `close()`, under the same destination rules as `upload_from_string` (create-only when a span sets `if_generation_match=0`, create-or-replace otherwise). An exception inside the `with` block discards the spool and sends nothing, as an unfinished GCS resumable upload leaves no object |
 | `copy_blob` | merge audio copy (`merge_conversations.py:778-782`: unconditional for a merge, `if_generation_match` 0 or the listed generation for a sync bridge at 822), frame-request promotion (cut) | One CopyObject with `MetadataDirective=REPLACE` and a fresh destination identity. The source is HEADed first, and a source over 5 GiB raises `ValueError`. Source and destination conditions are set separately (see "Copy to another key") |
 | `patch()` | `_backfill_chunk_metadata` (`storage.py:839`), `link_archive_captures` (2642), `audio_packs.link_conversations` (321) | One CopyObject onto the same key (see "Object identity") |
 | `compose` | `live_cap_staging.seal` (`utils/sync/live_cap_staging.py:551`), reachable only with STT cap dispatch | Raises `NotImplementedError`. Lifespan startup refuses `STT_CAP_DISPATCH_ENFORCEMENT=true` while the storage client is S3 |
@@ -3321,15 +3382,42 @@ checks the identity itself:
   `metadata` come from HeadObject or GetObject response headers.
   `time_created` reads `omi-created`, because S3 `LastModified` resets on
   every copy.
-- **Checksums.** Every PutObject and CopyObject sends
-  `ChecksumAlgorithm=CRC32C`, and every HeadObject and GetObject sends
-  `ChecksumMode=ENABLED`. `Blob.crc32c` is the returned `ChecksumCRC32C`,
-  the base64 of the big-endian CRC32C, which is the format GCS uses. The sync
+- **Checksums.** The adapter computes the CRC32C itself and never asks
+  botocore to. Every PutObject sends `ChecksumCRC32C`, the base64 of the
+  big-endian CRC32C of the exact body, computed with `google-crc32c`
+  (`google_crc32c.Checksum`, fed while the body is read or spooled). It never
+  passes `ChecksumAlgorithm` to PutObject. PutObject's service model names
+  `ChecksumAlgorithm` as its `requestAlgorithmMember`, so botocore's
+  `resolve_request_checksum_algorithm` (`botocore/httpchecksum.py:327-362`,
+  botocore 1.44.15) computes the value itself, and for CRC32C without `awscrt`
+  it raises `MissingDependencyException` before any request is sent. A
+  supplied `x-amz-checksum-*` header makes that resolver return at once
+  (`has_checksum_header`), so no default CRC32 is added either. S3 checks the
+  supplied value against the body and answers `BadDigest` on a mismatch; the
+  adapter maps that to `ServiceUnavailable`, and the call can be retried from
+  the same bytes or spool. CopyObject has no `httpChecksum` trait, so its
+  `ChecksumAlgorithm=CRC32C` is only the `x-amz-checksum-algorithm` header,
+  and S3 computes the destination's checksum from the source bytes. HeadObject
+  and GetObject send `ChecksumMode=ENABLED`. HeadObject has no trait either.
+  GetObject lists CRC32C among its response algorithms, and without `awscrt`
+  botocore skips validating it and still returns the header, so the adapter
+  reads `ChecksumCRC32C` and does not depend on SDK response validation.
+  `Blob.crc32c` is that returned value, which is the format GCS uses. The sync
   bridge copy skips a destination whose `crc32c` and size equal the source's
   (`_same_object`, `merge_conversations.py:805-810`, and its `raced` branch at
   823-830). Without the checksum every repeat bridge copy would overwrite an
   identical destination and mint it a new generation. `md5_hash` stays `None`:
   an SSE-KMS ETag is not an MD5, and no retained caller decides on it.
+  The dependency closure and the per-image serialization probe are under
+  "Python dependency closure".
+
+  Rejected: `boto3[crt]` (that is, `awscrt`) in both image locks so that
+  `ChecksumAlgorithm=CRC32C` works on PutObject. It adds a native package to
+  both images and to the macOS and Windows locks for one checksum, and once
+  installed it changes botocore process-wide: the SigV4 and S3 presign
+  signers of every client switch to their CRT versions (`AUTH_TYPE_MAPS`,
+  `botocore/auth.py:1216-1219`), which would put the presigned playback and
+  chat-file URLs on a different signer from the one the tests ran. `google-crc32c` is already in both locks.
 - **Guarded read.** `download_as_bytes(if_generation_match=G)`, or a read of
   `Blob(name, generation=G)`, is one GetObject. The adapter compares the
   response's `omi-generation` with G before it returns the body, and raises
@@ -3480,9 +3568,10 @@ adapter maps what it calls:
   `delete_owner_bucket_prefix` then raises. In an account wipe that is a
   `required_failures` entry (`services/users/account_deletion.py:212-214`),
   so the wipe stays unfinished and is run again. In the
-  cascade delete the background task raises and logs, as any storage failure
-  there does upstream. The next cascade or account purge of that prefix drains
-  it again. A
+  cascade delete the purge runs inside the request before any row is deleted
+  (step 6 and the donor branch of "Cascade conversation delete"), so the route
+  answers 503, the conversation stays listed, and the user's retry drains the
+  prefix again. A
   `CompleteMultipartUpload` that raced an abort turns its parts into an object
   version. Because the drain runs before the version listing, that version is
   deleted with the others, and if it appeared later, the verification re-list
@@ -3540,14 +3629,25 @@ skip the canonical branch:
 - The account purge skips the bucket (`storage.py:265`, `if not bucket_name`).
 
 Rejected: provisioning a Sydney canonical bucket now. It would add an erasure
-dependency, and a background failure after a 204 DELETE if misconfigured, for a
-bucket that nothing writes.
+dependency, and a failed cascade delete if misconfigured, for a bucket that
+nothing writes.
 
-**Guard port.** Setting the variable later must neither fail nor weaken the
-upstream checks. `get_canonical_audio_bucket` (`storage.py:2653`) requires
+**Enablement is a separate card.** The port's inline step 6 calls
+`delete_conversation_audio_files` directly, under the held
+`explicit_memory_deletion` gate. The canonical branch of
+`delete_privacy_conversation_audio` takes an `audio_conversation_deletion`
+gate, and `destructive_operation_gate` refuses a nested gate of another kind
+(`DestructiveOperationInProgress`, `database/legal_holds.py:623-627`), so it
+cannot run inline as written. Lifespan startup therefore refuses a set
+`BUCKET_CANONICAL_AUDIO` until the card that enables it gives the canonical
+erase a place in the request, or a record that owes it. The guard below is the
+part of that card that does not depend on the choice.
+
+**Guard port.** Setting the variable later must not weaken the upstream
+checks. `get_canonical_audio_bucket` (`storage.py:2653`) requires
 location `us-central1`, versioning off and soft delete off. An S3 bucket has no
 `soft_delete_policy` and is not in `us-central1`, so it would raise on every
-call. In a cascade delete that happens in the background task after the
+call. Upstream calls it in the cascade delete's background task after the
 route has answered 204, before `audio_packs.delete_conversation` and before
 the private and derived purge. The port keeps the GCS branch verbatim and adds
 an `S3Bucket` branch that calls `bucket.erasure_posture()`. Every call in it
@@ -3565,8 +3665,7 @@ cached for 300 s, as upstream. The task role gains `s3:GetBucketLocation`,
 `s3:GetBucketVersioning`, `s3:GetBucketObjectLockConfiguration` and
 `s3:GetReplicationConfiguration` on that bucket only. When the variable is set,
 lifespan startup calls the validator once and fails the boot on any error, so
-a misconfigured bucket fails the deploy rather than a cleanup after a 204
-DELETE.
+a misconfigured bucket fails the deploy rather than a conversation delete.
 
 **Tests** (the storage card):
 
@@ -3575,9 +3674,9 @@ DELETE.
   `audio/`, `merged/`, `playback/`, `raw-live/` and `audio-outbox/` objects in
   both `BUCKET_PRIVATE_CLOUD_SYNC` and `BUCKET_AUDIO_DERIVED`, plus a linked
   `raw-sync/` original whose link exists only in object metadata. Run
-  `DELETE /v1/conversations/{id}?cascade=true`, then drain the background task.
-  Assert that it completes without raising and that every one of those
-  objects is gone, including the linked original. Assert that an unrelated
+  `DELETE /v1/conversations/{id}?cascade=true`. Assert that it answers 204,
+  that no background task was queued, and that every one of those objects is
+  gone by the time the response returns, including the linked original. Assert that an unrelated
   conversation's objects survive.
 - Single-request writes: the botocore `before-call` guard from "Single-request
   writes, no multipart" is armed for the whole storage suite, so any
@@ -3605,11 +3704,14 @@ DELETE.
     upload under each of `chunks/{uid}/` in `BUCKET_PRIVATE_CLOUD_SYNC` and
     `{uid}/` in `BUCKET_CHAT_FILES`. Both are drained and verified before the
     purge returns.
-- Canonical configured on a Sydney bucket with no versioning, Object Lock or
-  replication: the validator passes. Seed a source, a pack and its manifest
-  for the conversation plus an unaffected capture, then run the same cascade
-  delete. Assert that `audio_packs.delete_conversation` erases the affected
-  source, rewrites the pack, publishes a `complete` manifest whose
+- Canonical guard, exercised directly because startup refuses the variable
+  in the port: lifespan startup with `BUCKET_CANONICAL_AUDIO` set fails. With
+  the variable set in the test only, on a Sydney bucket with no versioning,
+  Object Lock or replication, the validator passes. Seed a source, a pack and
+  its manifest for the conversation plus an unaffected capture, then call
+  `delete_privacy_conversation_audio` outside any gate, as upstream's
+  background task does. Assert that `audio_packs.delete_conversation` erases
+  the affected source, rewrites the pack, publishes a `complete` manifest whose
   `pack_generation` equals the rewritten pack's `omi-generation`, and keeps
   the unaffected capture. Assert that the private and derived purge then runs.
 - Negative posture cases, each raising before any object call: region
@@ -3661,9 +3763,24 @@ DELETE.
 body (`routers/conversations.py:1436`). The released app treats exactly 204 as
 success, retries only 409 within its budget, and shows any other answer as a
 failed delete (`app/lib/backend/http/api/conversations.dart:331-332`). The port
-keeps that contract. Everything below runs before the 204, except the audio
-erasure, which runs as a background task (see "Canonical audio" and
-"Owner write fence and owner purge").
+keeps that contract. Everything below runs before the 204, the audio
+erasure included. Upstream runs that erasure as a background task after the
+204; the port moves it into the request (step 6).
+
+**Retry authority.** Without Cloud Tasks there is no obligation runner, so
+the only handle a retry can start from is what the chain has not yet deleted:
+the survivor's row with its `sync_merged_from` donor list, which the app keeps
+showing after any answer other than 204 (`conversation_provider.dart:1650-1661`
+restores it), and for a merge, the merge job's record. The port orders the
+chain so that every step that erases stored content either finishes before
+that handle is deleted, or reruns from what survives it. A step that fails
+before the survivor row is deleted answers 5xx with the row and its donor list
+intact, so the user's retry, or the merge job's recovery, runs the step again.
+Upstream has two places where a failure is swallowed or runs after the handle
+is gone. The port changes both: the survivor's audio purge (step 6) and every
+donor step ("Donor branch"). The steps that still run after the survivor row
+is deleted are listed under "Inherited best-effort steps", each with what it
+can leave behind in the port.
 
 The chain keeps upstream's cleanup steps even where the port disables the
 provider that feeds them. Disabling a route or a writer does not disable the
@@ -3705,43 +3822,67 @@ result, `record_deletion` purges batch rows inline.
 | 2a. `purge_batch_owner(uid, conversation_id=…)` (`database/batch_pipeline_purge.py:161-218`), called from `record_deletion` | Data-plane seam. Checks the tombstone, then for `batch_pipeline_prod` and `batch_pipeline_dev` pages `owner_key ==` over `jobs`, `results`, `artifacts`, `projections`, `intakes`, `shadow_jobs`, `coalesce_groups`, `coalesce_sources` and `coalesce_heads`, plus the `artifacts` `owner_id ==` fallback: 20 equality queries with `start_after` and `limit(100)` | Batch admission is off and no port path writes these collections, so every query returns no rows. `delete_batch_object` is never called, and `BUCKET_BATCH_PIPELINE` is never read. `purge_jobstore_owner` and `mirror_refresh` return at once, because `BATCH_JOBSTORE_MODE` is unset (`database/jobstore/dual_store.py:742-752`) | Adapter error: 500, retried as step 2 |
 | 3. `delete_owner_prompt_embedding_cache` (1579, `utils/other/storage.py:1870`) | `BUCKET_PRIVATE_CLOUD_SYNC` is set, so this is one adapter DeleteObject of `audio/{uid}/{cid}/owner-prompt-embeddings.v1.enc` under the per-object lock. A HEAD 404 becomes `NotFound`, which the helper ignores | n/a | S3 error or lock timeout: 500 |
 | 4. Memory retraction: `retraction_can_be_skipped`, then `retract_conversation_memories` (1587-1610) | `u/memory_items`, `u/memory_operations` and the canonical ledger documents, through the route's `db` client | n/a | `ConversationReplacementConflictError`: 503. Gate errors: 409 |
-| 5. Linked action items (1612-1628) | Read, then delete, `u/action_items` for the conversation (`delete_conversation_documents`, `database/action_items.py:1686-1716`). After the batch commit it runs `purge_source_items(source_kind='action_item')` for each deleted id (1713; the query and transaction are described in step 8d.3) and bumps the list-cache version in Valkey (`bump_action_items_list_version`, fail-open). For each open dated item, `sync_action_item_reminder` calls `_send_to_user` (`utils/notifications.py:246`), which reads `account_deletions/{uid}` and the user's tokens | No port path creates proactivity items (step 8d.3), so each per-item query returns nothing. Push is cut, no token is stored, so `_send_to_user` returns 0 before any FCM call. `delete_action_item_vectors_batch` returns at `index is None` (`database/vector_db.py:1215`) | Adapter error: 500. The proactivity purge and the reminder call are not wrapped. A retry does not revisit item ids whose rows the failed attempt already deleted; that is upstream behavior, and in the port there is no derived item for it to miss |
-| 6. Canonical snapshot and audio task (1632-1640) | `BUCKET_CANONICAL_AUDIO` is unset, so no `sync_merged_from` read here. `delete_privacy_conversation_audio` is queued as a background task | n/a | Raises only after the 204 |
+| 5. Linked action items (1612-1628) | Read, then delete, `u/action_items` for the conversation (`delete_conversation_documents`, `database/action_items.py:1686-1716`). After the batch commit it runs `purge_source_items(source_kind='action_item')` for each deleted id (1713; the query and transaction are described in step 8d.3) and bumps the list-cache version in Valkey (`bump_action_items_list_version`, fail-open). For each open dated item, `sync_action_item_reminder` calls `_send_to_user` (`utils/notifications.py:246`), which reads `account_deletions/{uid}` and the user's tokens | No port path creates proactivity items (step 8d.3), so each per-item query returns nothing. Push is cut, no token is stored, so `_send_to_user` returns 0 before any FCM call. `delete_action_item_vectors_batch` returns at `index is None` (`database/vector_db.py:1215`) | Adapter error: 500. The proactivity purge and the reminder call are not wrapped. A retry does not revisit item ids whose rows the failed attempt already deleted, so this per-item purge is inherited best-effort (see "Inherited best-effort steps") |
+| 6. Canonical snapshot and audio purge (1632-1640) | `BUCKET_CANONICAL_AUDIO` is unset, so no `sync_merged_from` read here. Port change: when `accepts_conversation_deletes()` is false, `_delete_conversation_under_gate` calls `delete_conversation_audio_files(uid, conversation_id)` (`storage.py:1245`) inline here instead of queuing `delete_privacy_conversation_audio`, and queues no audio background task. That is the call the task made with the canonical bucket unset: the six prefixes in `BUCKET_PRIVATE_CLOUD_SYNC` and `BUCKET_AUDIO_DERIVED` through `delete_owner_bucket_prefix` (drain, versions, verification re-list), and the linked `raw-sync/` and `raw-mobile-batch/` originals. With the obligation runner configured, upstream's accepted path is unchanged | n/a | Legal-hold or gate errors: 409. Any other error, including `ServiceUnavailable` from the drain and `owner storage purge left objects`: 503 "Conversation storage deletion is busy, please retry". Nothing after this step has run, so the row, its donor list and the frames are intact, and the retry runs the purge again |
 | 7. `delete_conversation_screen_frames` (1650, `utils/screen_frames/store.py:54`) | Reads `u/conversations/{id}/screen_frames` and deletes its documents | The `screen_frames` router is cut and nothing writes that subcollection, so it is empty and no storage call is made. `BUCKET_SCREEN_FRAMES` would matter only for an existing frame | Adapter error: 500 |
 | 8a. Frame evidence inventory (`services/conversation_frame_evidence.py:58-68`) | `u/conversations/{id}/photos` storage ids and `frame_requests` storage ids, then `persist_conversation_frame_deletion_outbox` | `frame_requests` is cut and the necklace has no camera, so both lists are empty and the outbox write loops zero times. The pixel-delete loop (81-86) never reaches the unset `BUCKET_FRAME_REQUESTS*` | Adapter error: 500 |
 | 8b. Raw inventory: `get_conversation_raw_snapshot` (71-75) | `u/conversations/{id}`, read for `sync_merged_from` donors | n/a | Any error becomes `LakeFetchError`: 503 "Conversation storage deletion is busy, please retry" |
 | 8c. Lake teardown: `lake_wipe.purge_conversation_lake_objects` (`utils/other/lake_wipe.py:43-74`) for the conversation and each donor | Data-plane seam. `_fence_conversation_uploads` runs a transaction on `u/deleted_conversations/{id}`: it exists after step 2, and for a donor it is created. `delete_entity_upload_candidates` (`utils/other/object_lake.py:590-635`) then runs one key-range query on `lake_upload_candidates` for its only data class (`key >= v1/spaces/{uid}/transcript/{id}/` and `<` its successor) | `BUCKET_OBJECT_LAKE` is unset, so `delete_space_entity` is skipped. The candidate purge still runs, as upstream requires ("An absent bucket must not strand existing owner-derived Firestore intents", `lake_wipe.py:37`). No lake writer is admitted (`write_admitted`, `config/object_lake.py:72-81`), so every query is empty, and no storage, resumable-session or KMS call is made | Any adapter error becomes `LakeFetchError`: a retryable 503, not an inert cut. The app shows a failed delete, and the user's retry runs the chain again |
-| 8d. `delete_conversation_with_sync_sources` (`utils/conversations/merge_conversations.py:929-975`) | Donor branch below. Then `conversations_db.delete_conversation` (`database/conversations.py:2594-2631`) for the survivor, steps 8d.1 to 8d.5 in that order. Then `record_survivor_deleted` (a metric that never raises) and the folder count refresh (`u/folders`, errors logged) | n/a | As each sub-step |
+| 8d. `delete_conversation_with_sync_sources` (`utils/conversations/merge_conversations.py:929-975`) | Donor branch below. Then `conversations_db.delete_conversation` (`database/conversations.py:2594-2631`) for the survivor. Port change in `delete_conversation`: the second sweep (8d.4) moves up to run straight after 8d.1, so the order is 8d.1, 8d.4, 8d.2, 8d.3, 8d.5. The sweep still runs after the row delete, which is what it needs, and a failure in 8d.2 or 8d.3 can no longer skip it. Every donor is finished before this call ("Donor branch"), so the survivor row and its donor list are the last handle the chain deletes. Then `record_survivor_deleted` (a metric that never raises) and the folder count refresh (`u/folders`, errors logged) | n/a | A donor failure: 503 for `ServiceUnavailable` or an S3 `ClientError` (port change in `delete_conversation_and_frame_evidence`, beside its `LakeFetchError` mapping), 500 for any other error, both before the survivor's row is deleted. Survivor sub-steps as below |
 | 8d.1. Row and children (2603-2620) | `speaker_auto_enroll.retract_conversation` (a `u/people` transaction under `external_write_fence`), `leave_capture_group` (errors logged), every subcollection through `list_collection_ids` and a recursive delete, the row itself, `stop_quiet_check_for_conversation` (`conversation_finalization_jobs`) and `u/transcript_corrections/{id}` | `processing_backlog.remove` is skipped, because STT cap dispatch is off | Adapter error: 500 |
 | 8d.2. `invalidate_people_stats_cache(uid)` (2621, `database/people_stats_cache.py:201-210`) | One Valkey `SET` of the uid's people-stats generation key with its TTL, through `create_bounded_redis_client` (TLS as in "Valkey: TLS on every client") | `REDIS_DB_HOST` is set, so it runs | Best effort: a Valkey error is logged and counted by `_record_uncached`, never raised. Entries under the old generation then expire by TTL |
-| 8d.3. `purge_source_items(source_kind='conversation')` (2622-2624, `database/proactivity.py:711-727`) | Through the route's `db` client, so the Aurora adapter. Streams `u/proactivity_items` where `source_id == {id}`. For each hit, one transaction reads the item and `u/conversations/{id}` (already deleted, so not visible), then rewrites the item with `content` removed, `state='suppressed'` and `terminal_reason='source_deleted'`. The content-free row stays as cost evidence | No port path creates items: `claim_item` (`database/proactivity.py:100`) is reached only through `utils/proactivity.py`, which only `llm_gateway/gateway/proactivity_budget.py` imports, and the port does not deploy the LLM gateway (see "LLM: Bedrock through `langchain-aws`"). The query runs on every delete anyway and returns no rows | Not wrapped. An adapter error on the query or in a transaction raises, and the route answers 500 after the row is gone. The user's retry runs the chain again: `record_deletion` keeps the tombstone, the row read is empty, and `delete_conversation` reruns 8d.1 to 8d.5, so this purge runs again |
-| 8d.4. Second subcollection sweep (2625-2630) | `list_collection_ids` and a recursive delete again, for a child that a writer committed after reading the parent just before the delete | n/a | Adapter error: 500, rerun on retry |
+| 8d.3. `purge_source_items(source_kind='conversation')` (2622-2624, `database/proactivity.py:711-727`) | Through the route's `db` client, so the Aurora adapter. Streams `u/proactivity_items` where `source_id == {id}`. For each hit, one transaction reads the item and `u/conversations/{id}` (already deleted, so not visible), then rewrites the item with `content` removed, `state='suppressed'` and `terminal_reason='source_deleted'`. The content-free row stays as cost evidence | No port path creates items: `claim_item` (`database/proactivity.py:100`) is reached only through `utils/proactivity.py`, which only `llm_gateway/gateway/proactivity_budget.py` imports, and the port does not deploy the LLM gateway (see "LLM: Bedrock through `langchain-aws`"). The query runs on every delete anyway and returns no rows | Not wrapped. An adapter error on the query or in a transaction raises, and the route answers 500 after the row is gone. The app restores the conversation in its list, so a retry from that list runs the chain again (the row read is empty and `delete_conversation` reruns), but nothing durable owes it: once the app reloads the list from the server, the conversation is gone and no retry comes. Inherited best-effort (see "Inherited best-effort steps") |
+| 8d.4. Second subcollection sweep (2625-2630, run second in the port) | `list_collection_ids` and a recursive delete again, for a child that a writer committed after reading the parent just before the delete | n/a | Adapter error: 500 after the row is gone. Best-effort as 8d.3 |
 | 8d.5. `_delete_conversation_search_index` (2631, 831-840) | `delete_conversation_index_doc` returns at `typesense_configured()` (`utils/conversations/typesense_index.py:329`) | `TYPESENSE_HOST` is unset, so no Typesense call | Fail-open: any error is logged |
 | 8e. Frame-request rows: `delete_frame_requests_for_conversation` (87) | `frame_requests` rows for the conversation (none) | Cut as 8a | Adapter error: 500 |
 | 9. Vectors (1657-1658) | `delete_vector` returns at `index is None` (`vector_db.py:328`). `delete_transcript_chunk_vectors` returns before `_account_external_data_write` touches Firestore (`vector_db.py:73-74`, 1375) | Pinecone cut | none |
 | 10. `record_product_event`, then 204 | Best-effort in-process metric (`utils/product_metrics.py:235`) | n/a | none |
 
-**Donor branch** (a survivor of a merge or sync bridge whose row lists
-`sync_merged_from`), inside step 8d, for each donor:
+**Donor branch.** A survivor of a smart merge or a sync bridge lists its donors in `sync_merged_from`, and step 8d purges each one before the
+survivor. Donors exist in the port even with offline sync cut. Live smart merge
+defaults to `merge` (`DEFAULT_SMART_MERGE_MODE`,
+`config/conversation_smart_merge.py:38-51`), the durable finalizer calls
+`smart_merge_step` for a pendant conversation (`utils/conversations/finalizer.py:563`),
+and `absorb_conversation` folds the new conversation into its predecessor and
+writes the union of donors to the survivor's `sync_merged_from`
+(`utils/conversations/smart_merge.py:642-668`). The donor keeps its own
+`chunks/` and `raw-live/` objects under its id.
 
-1. `record_deletion(donor)`: steps 2 and 2a again. An exception is logged and
-   the donor is still purged (`merge_conversations.py:952-955`).
-2. `_delete_conversation_and_related_data(donor, purge_sync_sources=False)`
-   (978): memory retraction (raises, so 500), linked action items with
-   reminders and vectors (step 5; errors logged), `delete_conversation_photos`,
-   and `delete_conversation_audio_files(uid, donor)`. This last call is
-   synchronous: the S3 prefix purges, including the multipart drain, run
-   before the 204, and their errors are logged. Then `delete_vector` and a raw
-   `delete_conversation` for the donor, which runs steps 8d.1 to 8d.5 for it:
-   row and children, the people-stats bump, the donor's proactivity purge, the
-   second sweep and the Typesense hook. Without `merged_into`, an error there
-   is logged and not raised (`merge_conversations.py:1095-1107`), and the
-   survivor's delete then answers 204. A user retry cannot reach that donor
-   again, because the survivor's row and its `sync_merged_from` are gone. This
-   is upstream behavior. It leaves nothing behind in the port, because no
-   proactivity item exists (step 8d.3) and every other donor store is erased
-   by an earlier step. A card that deploys a proactivity producer must make a
-   donor purge failure raise first.
+Upstream, without `merged_into`, swallows every donor failure except memory
+retraction: the tombstone write (`merge_conversations.py:952-955`), the action
+items (1045-1048), the photos (1071-1075), the audio purge (1077-1086, logged
+unless `merged_into`) and the donor's row delete (1093-1107). The survivor's
+row and donor list are then deleted and the route answers 204, so a transient
+S3 failure leaves the donor's audio with no handle that reaches it again.
+
+**Port change: every donor step that erases stored content raises.**
+`delete_conversation_with_sync_sources` lets a `record_deletion(donor)`
+exception propagate, and calls
+`_delete_conversation_and_related_data(donor, purge_sync_sources=False, merged_into=merged_into, strict_donor=True)`.
+With `strict_donor=True` the action-item read and delete, the photos delete,
+the audio purge and the raw `delete_conversation` raise, as they already do
+when `merged_into` is set. The reminder cancels and the vector deletes stay
+logged: they hold no stored content in the port (push and Pinecone are cut).
+For each donor, in order:
+
+1. `record_deletion(donor)`: steps 2 and 2a again.
+2. Memory retraction (raises upstream already), linked action items (step 5),
+   `delete_conversation_photos`.
+3. `delete_conversation_audio_files(uid, donor)`, synchronously, through the
+   same drain, version pass and verification re-list as step 6.
+4. `delete_vector`, then a raw `delete_conversation` for the donor in the
+   port order (8d.1, 8d.4, 8d.2, 8d.3, 8d.5).
+
+All of it runs before the survivor's `delete_conversation`. A failure at any
+of these steps raises out of step 8d. The route answers 503 for a storage
+error (step 8 maps `ServiceUnavailable` and S3 `ClientError` from the donor
+purge as it maps `LakeFetchError`) and 500 for an adapter error, with the
+survivor's row and donor list still in place. The retry walks the donor list
+again. Every step above is idempotent: the tombstone `create` keeps an
+`AlreadyExists`, the retraction skips when nothing is left, the queries
+return nothing, an emptied prefix purges cleanly, and `delete_conversation`
+on an absent row reruns its tail (`speaker_auto_enroll.retract_conversation`
+returns on an absent row, `database/speaker_auto_enroll.py:244-255`).
 
 The tombstones stay. `record_deletion` creates `u/deleted_conversations/{id}`
 for the survivor and each donor, and no step of the chain deletes them: they
@@ -3756,6 +3897,27 @@ the conversation id, `deleted_at`, `created_at` and the from-segments client
 session id.
 
 The donors' lake candidates are fenced and checked in step 8c.
+
+**Inherited best-effort steps.** These run after the survivor's row is
+deleted, or after the rows they key from are deleted, and no record owes a
+retry of them. Each is kept as upstream wrote it because in the port it can
+leave no stored content behind:
+
+| Step | Can leave behind | Why that is nothing in the port |
+| --- | --- | --- |
+| 5, per-item `_purge_proactivity_source` after the action-item batch commit (`database/action_items.py:1713`), and the same post-commit purge in every other action-item delete | A `u/proactivity_items` row keyed to a deleted item, with `content` | No port path creates one (step 8d.3) |
+| 8d.2, people-stats generation bump | Stale cache entries | Valkey only; they expire by TTL |
+| 8d.3, `purge_source_items` for the survivor | As step 5 | As step 5 |
+| 8d.4, second sweep | A child committed after the first sweep, if the sweep itself fails | Runs second in the port, so only its own failure in that race window leaves a child |
+| 8d.5, Typesense hook | A search document | `TYPESENSE_HOST` is unset |
+| Folder count refresh | A stale count | Derived, recomputed on the next folder write |
+
+A guard keeps the first and third rows true. A static import-closure test,
+beside the runtime-image contract tests, asserts that `database.proactivity.claim_item`
+is not reachable from `main.py` or `pusher/main.py`. A card that deploys a
+proactivity producer, or sets `TYPESENSE_HOST`, fails that test or this table,
+and must first move those purges ahead of the row delete or give them a
+record that owes the retry.
 
 Rejected: short-circuiting steps 2a and 8c when `BUCKET_BATCH_PIPELINE` or
 `BUCKET_OBJECT_LAKE` is unset. Their rows are Firestore rows that can exist
@@ -3776,11 +3938,28 @@ collections, and `key` on `lake_upload_candidates`.
 - Merge (`POST /v1/conversations/merge`): the job deletes each source with
   `_delete_conversation_and_related_data(source, merged_into=new)`
   (`merge_conversations.py:464`), and recovery uses `delete_merged_source`
-  (1194). That is the donor branch, with `merged_into` set, so an audio purge
-  failure, or a failure in the source's steps 8d.1 to 8d.5 (its proactivity
-  purge included), raises and the job's recovery owns the retry. It also runs
-  `delete_conversation_with_sync_sources` for the source's own donors, which
-  repeats steps 2 and 2a for each. It does not call steps 7 or 8c. Before the
+  (1194). That is the donor branch, with `merged_into` set, so every failure
+  raises and the job's recovery owns the retry. For each source it runs, in
+  order: retraction, action items, photos, the audio purge, `delete_vector`,
+  then `delete_conversation_with_sync_sources(source, merged_into=new)`, which
+  purges the source's own donors under the strict branch above and then runs
+  the source's `delete_conversation`. It does not call steps 7 or 8c.
+
+  A failure before the source's row delete leaves the row, so recovery's
+  `resume_source_cleanup` (`merge_conversations_job.py:105-123`) finds it,
+  checks its `merge_job_id` binding and replays `delete_merged_source`. A
+  failure after it does not: upstream `resume_source_cleanup` skips a source
+  whose row is gone (`if source is None: continue`, 117-118), so a proactivity
+  or second-sweep failure there is never retried. **Port change:** for a
+  source listed in `job['conversation_ids']` whose row is gone,
+  `resume_source_cleanup` calls `conversations.delete_conversation(owner, cid)`
+  and continues. The job record is the retry authority for that tail. The
+  call reruns only the idempotent tail keyed by that id (the row delete is a
+  no-op), and needs no binding check: the id came from the job's own record,
+  and the tombstone refuses any new row with that id. The source's donors
+  need no replay, because the strict branch finished them before the source
+  row was deleted. Recovery reaches `resume_source_cleanup` through
+  `reconcile` and the in-process dispatcher ("Durable finalization"). Before the
   deletes, the job copies each source's chunks into the new conversation's
   `chunks/` prefix (`merge_conversations.py:741`). Those keys are absent, so
   each copy is a CopyObject create with `IfNoneMatch: *` and its own fresh
@@ -3824,16 +4003,48 @@ adapter and moto S3:
   answers 503. A held gate answers 409 after 20 s. An adapter
   `ServiceUnavailable` on the survivor's `proactivity_items` `source_id` query
   answers 500 with the row already deleted and the tombstone kept, and on the
-  item's purge transaction likewise. A retry after each answers 204, and after
-  the proactivity faults the seeded item ends scrubbed as above. A Valkey error
-  on the people-stats bump does not change the 204.
+  item's purge transaction likewise. In both, assert that the second sweep had
+  already run: a child that a stub commits under the conversation after the
+  first sweep is gone. A client retry then answers 204 and the seeded item
+  ends scrubbed. This pins the best-effort path as far as it goes; nothing
+  asserts a retry without the client. A Valkey error on the people-stats bump
+  does not change the 204.
+- Survivor audio fault: the scripted S3 stub answers `ServiceUnavailable` once
+  on the survivor's `raw-live/` purge. The delete answers 503, and the
+  survivor's row, its `sync_merged_from`, its frames and its `chunks/` objects
+  in the other bucket are all still there (steps 7 onward did not run). No
+  background task was queued. The retry answers 204, and every prefix is
+  empty. A drain that never finishes ("Drain" tests) answers 503 the same way.
+- Donor faults, one run each, on a survivor with one smart-merge donor that
+  `absorb_conversation` created (not a sync bridge), holding `chunks/` and
+  `raw-live/` objects: an S3 `ServiceUnavailable` on the donor's `chunks/`
+  purge answers 503; an adapter fault on the donor's tombstone `create`, on its
+  action-item query and on its `proactivity_items` query each answer 500. In
+  each run, assert that the survivor's row and its `sync_merged_from` still
+  list the donor, so the conversation is still listed. The retry answers 204,
+  both donor prefixes are empty, the donor row is gone, the donor's seeded
+  proactivity item is scrubbed, and both tombstones remain. Upstream's
+  swallowing branch fails this test: it answers 204 with the donor's objects
+  still present.
 - A merge job over two sources, one with a sync donor. Assert that each source
   and donor goes through the donor branch, that the source and donor
   tombstones all exist afterwards, and that each copied chunk in the new
   conversation was created with `IfNoneMatch: *` and has an `omi-generation`
-  different from its source's. With an adapter `ServiceUnavailable` on one
-  source's `proactivity_items` query, the job raises into its recovery, and the
-  recovery's retry completes the delete.
+  different from its source's. Faults, one run each:
+  - Source post-row failure: an adapter `ServiceUnavailable` on one source's
+    `proactivity_items` query, which runs after that source's row is deleted.
+    The job returns `recovery_pending`; `reconcile` answers `cleanup_requeued`;
+    `resume_source_cleanup` finds the source row gone and calls
+    `delete_conversation` for it. Assert that the source's seeded proactivity
+    item ends scrubbed, that a child committed under the source after its
+    first sweep is gone, and that `dispatch_merge_completed` ran once. With
+    upstream's `continue` the item keeps its `content`, so the test fails.
+  - Donor-of-source S3 failure: `ServiceUnavailable` on the sync donor's
+    `chunks/` purge. The source's row is still present, recovery replays
+    `delete_merged_source` for it, and the donor's prefix ends empty.
+- Closure guard: the static test in "Inherited best-effort steps" passes on
+  the port tree, and fails on a fixture tree in which `main.py` imports
+  `utils.proactivity`.
 
 ### Playback audio: inline cold build
 
@@ -4107,8 +4318,8 @@ same gap. None is on the MVP path in `in_process` mode:
 - `AUDIO_MERGE_DISPATCH_MODE` unset (`inline`) and
   `AUDIO_ARCHIVE_REGIONAL_CACHE_ENABLED` unset (false). See "Playback audio:
   inline cold build".
-- `BUCKET_CANONICAL_AUDIO` unset. See "Canonical audio: unset for MVP, guard
-  ported".
+- `BUCKET_CANONICAL_AUDIO` unset, and lifespan startup refuses it set. See
+  "Canonical audio: unset for MVP, guard ported".
 - `REVIEW_SURFACE_MODE` and `DREAM_AGENT_ENABLED` stay at their defaults (off).
   Their routers are also removed by `OMI_DISABLED_ROUTERS`, so the 404 the
   client reads as "Review off" does not depend on the flag.
