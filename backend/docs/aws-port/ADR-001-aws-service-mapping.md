@@ -4172,7 +4172,7 @@ as erasing whatever S3 later completes under an erased prefix, keeps a
 recovery without an end date: the ledger sweep visits every row whatever
 its age ("S3 writes whose outcome is unknown").
 
-Six more rules came out of review of those mechanisms:
+Seven more rules came out of review of those mechanisms:
 
 - Authority is checked at the first durable effect, not the last. An
   erasure's first commit that names its conversation (the
@@ -4215,9 +4215,20 @@ Six more rules came out of review of those mechanisms:
   end separately (`cleanup_settled`) and ends only on those entries. A
   terminal outcome that stops new erasures (a deleted target) still
   drains every erasure already committed before it settles, a replay of
-  a committed tombstone is never refused, and a job that still owes one
+  a retirement the job committed is never refused, and a job that still
+  owes one
   is retried without an attempt cap rather than handed to manual
   recovery ("Custody of the sources").
+- A fence of one scope is not a grant of a broader one. A tombstone says
+  that some delete decided to hide a conversation and erase it to that
+  delete's own scope; it carries no scope and no owner, and the user's
+  `DELETE` writes the same tombstone whether or not it cascades. A merge
+  job's authority to run its strict tail on a source, and to record that
+  tail settled, is its own `retired_sources` entry, which only the
+  commit that creates the source's tombstone writes. A tombstone the job
+  did not write cedes the source to the delete that wrote it, and a
+  missing row is not read as the full tail having run ("Custody of the
+  sources"; "Row gone" in "Sibling paths that reuse the chain").
 
 The chain keeps upstream's cleanup steps even where the port disables the
 provider that feeds them. Disabling a route or a writer does not disable the
@@ -4487,11 +4498,17 @@ collections, and `key` on `lake_upload_candidates`.
   At both entry points, the job loop and `delete_merged_source`, each source
   runs:
 
-  1. `record_deletion(uid, source)`, unwrapped, so any failure raises (steps 2
-     and 2a: the tombstone `u/deleted_conversations/{source}`, the staged
-     chunk purge and the batch purge). This is the source's fence. It commits
-     before any destructive step of that source, and a replay keeps the
-     original tombstone (`AlreadyExists`).
+  1. `record_deletion(uid, source, merge_custody=(job_id, epoch))`,
+     unwrapped, so any failure raises (steps 2 and 2a: the tombstone
+     `u/deleted_conversations/{source}`, the staged chunk purge and the
+     batch purge). This is the source's fence and its custody transaction
+     (item 6 of the processing obligation, "Custody of the sources"). It
+     commits before any destructive step of that source, and it creates
+     the tombstone only together with the job's `retired_sources` entry
+     for the source. A replay of the job's own entry writes nothing but
+     the lease renewal. A tombstone the job did not write cedes the
+     source to the delete that wrote it, and steps 2 and the settle do
+     not run for it.
   2. `_delete_conversation_and_related_data(source, merged_into=new)`, which
      is strict because `merged_into` is set ("Donor branch"): retraction,
      action items, photos and the audio purge raise, `delete_vector` is
@@ -4524,30 +4541,50 @@ collections, and `key` on `lake_upload_candidates`.
   `resume_source_cleanup` (`merge_conversations_job.py:105-123`), which
   walks `job['conversation_ids']`:
 
+  Each listed source goes through step 1's custody transaction first,
+  whether or not its row exists. It decides from the job's own
+  `retired_sources` entry, never from the tombstone alone: a source the
+  job retired is a replay, a source with no entry and no tombstone is a
+  new retirement, and a source with no entry and a tombstone is ceded to
+  the delete that wrote it, so nothing below runs for it and it is not
+  settled. For a source the job retired:
+
   - Row present: it checks the `merge_job_id` and
     `transcript_corrections_moved_to` binding, as upstream does, and replays
-    `delete_merged_source`, which runs steps 1 and 2 again.
+    `delete_merged_source`, which runs step 2 again.
   - Row gone: upstream skips the source (`if source is None: continue`,
     117-118), so a failure after the source's row delete was never retried.
-    **Port change:** it calls `record_deletion(owner, cid)`, then
-    `conversations.delete_conversation(owner, cid)`, records the source in
-    the job's `cleanup_settled` (item 6 of the processing obligation), and
-    continues. A source whose tombstone exists is never treated as
-    finished until that entry commits. The
-    tombstone already exists, because step 1 committed before the row was
-    deleted, and the call keeps it. The call reruns only the idempotent tail
-    keyed by that id (the row delete is a no-op), and needs no binding check:
-    the id came from the job's own record, and the source's tombstone fences
-    the late writers that check it (`archive_capture_bytes`, the lake fence,
-    `admit` and `renew`). It does not refuse an ordinary row write, and none
-    is needed: after the seal no merge writer targets a source id. The
-    source's donors need no replay, because the strict branch finished them before the source row was deleted.
+    **Port change:** it runs the same strict tail,
+    `delete_merged_source(owner, cid, target, donors=entry)`, where `entry`
+    is the donor list the custody commit stored, passed through a new
+    keyword of `_delete_conversation_and_related_data` as the
+    `conversation_row` that `delete_conversation_with_sync_sources`
+    already accepts (`merge_conversations.py:929-943`). Then it records the
+    source in the job's `cleanup_settled` and continues. A missing row
+    shows only that some delete removed it, not which steps ran first: the
+    job's own tail removes it last, but a user's `DELETE` of the source
+    that met the job's tombstone (`AlreadyExists`, kept) removes it
+    without the merge's retraction, action-item and audio steps when it
+    does not cascade. So the job never runs a cheaper tail on that
+    evidence. Every step of `_delete_conversation_and_related_data`
+    works without the row: memory retraction and the action-item query
+    key on the conversation id, `photos` is streamed under the id, the
+    audio purge works by prefix (`utils/other/storage.py:1245-1269`), the
+    stored donor list replaces the row's `sync_merged_from`, and deleting
+    an absent row is a no-op. A rerun after the job's own tail finished
+    finds nothing to retract or delete. The tail needs no binding check:
+    the id came from the job's own record, and the source's tombstone
+    fences the late writers that check it (`archive_capture_bytes`, the
+    lake fence, `admit` and `renew`). It does not refuse an ordinary row
+    write, and none is needed: after the seal no merge writer targets a
+    source id.
 
   The job record is the retry authority until every source settles, and
   after five attempts `begin_recovery` dead-letters it for manual recovery
   (`conversation_merge_jobs.py:216-226`), with one port exception. A source
-  whose tombstone the job has committed or adopted is listed in the job's
-  `retired_sources`, and one whose strict tail has finished is listed in
+  whose tombstone the job itself committed is listed in the job's
+  `retired_sources` (never one whose tombstone another delete wrote, which
+  the job cedes), and one whose strict tail has finished is listed in
   `cleanup_settled` ("Custody of the sources", item 6 of the processing
   obligation). While `retired_sources` names an id that `cleanup_settled`
   does not, the cap does not apply: `begin_recovery` requeues the job as
@@ -4708,8 +4745,10 @@ collections, and `key` on `lake_upload_candidates`.
           `dispatch_merge_completed`. While `target_processing` is
           `pending` or `running` no source is deleted and no completion
           is sent. A settle that ends at `target_deleted` runs only item
-          6's drain, which finishes the strict tail of every source whose
-          tombstone already exists and touches no other source, and then
+          6's drain, which finishes the strict tail of every source the
+          job's own `retired_sources` lists, cedes a source whose
+          tombstone another delete wrote without running any tail for
+          it, and touches no other source, and then
           ends the job: no webhook, no new source retirement and no
           completion (item 6).
        3. Settle processing. The target's `processing_admitted_at` cannot
@@ -4808,9 +4847,9 @@ collections, and `key` on `lake_upload_candidates`.
        4. `finish` (`conversation_merge_jobs.py:182-194`) also refuses a job
           whose `target_processing` is `pending` or `running`, so no path
           marks the job `completed` while processing is owed, and a job
-          whose `cleanup_settled` does not list every id in
-          `conversation_ids`, so no path marks it `completed` while a
-          source's cleanup is owed. The target-deleted dead-letter
+          with an id in `conversation_ids` that neither `cleanup_settled`
+          nor `ceded_sources` lists, so no path marks it `completed`
+          while a source's cleanup is owed. The target-deleted dead-letter
           (item 6) likewise refuses while `retired_sources` names an id
           that `cleanup_settled` does not.
        5. The crash-orphan sweep yields to the obligation.
@@ -4843,30 +4882,64 @@ collections, and `key` on `lake_upload_candidates`.
             document. That is the delete's first durable effect, so
             every later step of the cascade comes after it. A row
             without the marker costs one more read and nothing else.
-          - Each source's retirement checks the job. The first commit of
-            a source's retirement, its tombstone `create` (step 1 of
-            "Sibling paths that reuse the chain", and the "Row gone"
-            branch), runs as `record_deletion(uid, source,
-            merge_custody=(job_id, epoch))`. Its transaction reads the
-            job document and checks `owned` at the epoch, then reads the
-            source's tombstone `u/deleted_conversations/{source}`.
-            - No tombstone: this would be a new retirement. It refuses
-              with `MergeTargetDeleted`, writing nothing, when
-              `target_deleted_at` is set, or when the target row it
-              reads is absent or `deleted`. Otherwise it creates the
-              tombstone (steps 2 and 2a as before), adds the source to
-              the job's `retired_sources` and renews the lease, all in
-              one commit, which writes the job document.
-            - Tombstone exists: the decision to erase this source was
-              already made, by an earlier run of this job or by the
-              user's own `DELETE` of the source. It is a replay. It does
-              not check the target, keeps the tombstone (`AlreadyExists`,
-              as today), adds the source to `retired_sources` if it is
-              not there, and renews the lease. The retirement then runs
-              its strict tail to the end whatever the target's state.
+          - Each source's retirement checks the job, and only the job's
+            own receipt is authority to erase a source. The first commit
+            of a source's retirement, its tombstone `create` (step 1 of
+            "Sibling paths that reuse the chain"), runs as
+            `record_deletion(uid, source, merge_custody=(job_id, epoch))`.
+            Its transaction reads the job document and checks `owned` at
+            the epoch, then reads the source's entry in the job's
+            `retired_sources` map, the source's tombstone
+            `u/deleted_conversations/{source}`, and the source row's
+            `sync_merged_from`. It decides from the entry first and from
+            the tombstone second:
+            - Listed in `retired_sources`: this job already decided to
+              erase the source, in the commit that created its
+              tombstone. It is a replay. It does not check the target,
+              writes only the lease renewal, and the retirement runs its
+              strict tail to the end whatever the target's state and
+              whether or not the source row still exists ("Row present"
+              and "Row gone" in "Sibling paths that reuse the chain").
               Refusing here would strand a committed erasure halfway:
               the tombstone fences the source's late writers, but its
               row, audio, photos, action items and memories would stay.
+            - Not listed, no tombstone: a new retirement. It refuses
+              with `MergeTargetDeleted`, writing nothing, when
+              `target_deleted_at` is set, or when the target row it
+              reads is absent or `deleted`. Otherwise one commit creates
+              the tombstone (steps 2 and 2a as before), adds the source
+              to `retired_sources` with the donor ids it read from
+              `sync_merged_from` (an empty list when the row is gone),
+              and renews the lease. No other commit writes a
+              `retired_sources` entry, so an entry exists only if this
+              job created that tombstone in the same commit. The donor
+              list is read now, while the row exists, for the same
+              reason `accept_deletion` reads it
+              (`conversation_tombstones.py:84-95`): another delete may
+              remove the row before the tail runs.
+            - Not listed, tombstone exists: another delete wrote it.
+              After the seal that is a user's `DELETE` of the source,
+              with the scope that request chose. The route defaults
+              `cascade` to false and writes the same tombstone before it
+              branches on `cascade` (`routers/conversations.py:1436-1445`,
+              1577), the tombstone carries identity only, with no scope
+              and no owner (`conversation_tombstones.py:47-54`), and a
+              non-cascade delete keeps the conversation's memories and
+              action items by design (`docs/memory/domain_model.md`,
+              "Delete / privacy matrix") and its audio (no
+              `delete_privacy_conversation_audio` task outside the
+              `if cascade:` branch, `routers/conversations.py:1581-1640`). So the tombstone
+              is no grant of the merge's broader erasure. The job never
+              adopts it: one owned transaction adds the source to the
+              job's `ceded_sources` with the lease renewal, and the job
+              runs no tail for that source, never lists it in
+              `retired_sources` or `cleanup_settled`, and leaves its
+              erasure to the delete that wrote the tombstone, which the
+              user's retry of that request carries to that request's
+              scope ("Retry authority"). The rule is the same whether
+              the target is live or deleted: a live target already
+              holds the source's content, so the merge is correct
+              without erasing the source further.
             The target's delete writes the job document too, so a new
             retirement's commit and the delete conflict on it in the
             adapter's `SERIALIZABLE` transactions: the second to commit
@@ -4874,14 +4947,25 @@ collections, and `key` on `lake_upload_candidates`.
             the tombstone. A source tombstone that commits first was
             decided while the target held the source's content, and that
             source's retirement runs to the end. A target delete that
-            commits first makes every later new retirement refuse.
+            commits first makes every later new retirement refuse. A
+            user's `DELETE` of the source races the new retirement on
+            the tombstone document itself: if the user's `create`
+            commits first, the job's commit aborts, and its retry finds
+            a tombstone with no entry and cedes the source; if the job's
+            commit is first, the user's `create` meets `AlreadyExists`,
+            keeps the job's tombstone and runs its own steps, and the
+            job's tail runs its own scope as well, which it decided
+            first.
           - Each source's tail settles on the job. When a source's strict
             tail returns (step 2 of "Sibling paths that reuse the
-            chain", or the "Row gone" branch's `delete_conversation`),
+            chain", in the "Row present" or the "Row gone" branch),
             one owned transaction adds the source to the job's
-            `cleanup_settled` with the lease renewal. The tombstone
-            records the decision; only this entry records that its
-            cross-store cleanup finished. The tail is idempotent ("Donor
+            `cleanup_settled` with the lease renewal. That transaction
+            refuses a source that `retired_sources` does not list, so
+            only a tail of this job's own retirement can settle, and
+            `cleanup_settled` is always a subset of `retired_sources`.
+            The tombstone records a decision; only this entry records
+            that the job's cross-store cleanup finished. The tail is idempotent ("Donor
             branch"), so a stop before this commit reruns it. The tail
             does not need the target: `BUCKET_CANONICAL_AUDIO` is unset,
             so `merged_into` only selects the strict branch and is passed
@@ -4897,13 +4981,15 @@ collections, and `key` on `lake_upload_candidates`.
                so the job record keeps its retry authority.
             2. Drain. The run walks `job['conversation_ids']` in order
                and sends each source through the custody transaction
-               above. A source with no tombstone refuses with
-               `MergeTargetDeleted` and nothing written, and the drain
-               leaves it untouched and moves on. A source with a
-               tombstone is a replay: unless `cleanup_settled` already
-               lists it, it runs its strict tail (the "Row present" or
-               "Row gone" branch, with the binding check as there) and
-               then its `cleanup_settled` commit. Any failure raises, the
+               above. A source that `retired_sources` lists is a replay:
+               unless `cleanup_settled` already lists it, it runs its
+               strict tail (the "Row present" or "Row gone" branch, with
+               the binding check as there) and then its
+               `cleanup_settled` commit. A source with no entry and no
+               tombstone refuses with `MergeTargetDeleted` and nothing
+               written, and the drain leaves it untouched and moves on.
+               A source with no entry and a tombstone is ceded to the
+               delete that wrote it, with no tail. Any failure raises, the
                run answers `recovery_pending`, nothing becomes terminal,
                and the job comes due again without an attempt cap while
                the owed set is not empty ("Sibling paths that reuse the
@@ -4911,10 +4997,12 @@ collections, and `key` on `lake_upload_candidates`.
             3. End. Only when `cleanup_settled` lists every id in
                `retired_sources`, one owned transaction ends the job and
                removes `merge_processing_job` from the target row if it
-               still exists. If `cleanup_settled` lists every id in
-               `conversation_ids`, every source was retired while the
-               target held its content and the job's duty is done:
-               `finish` records `completed`. Otherwise it writes
+               still exists. If every id in `conversation_ids` is in
+               `cleanup_settled` or `ceded_sources`, every source was
+               either retired while the target held its content or
+               deleted by the user's own request, nothing is left for
+               manual recovery, and the job's duty is done: `finish`
+               records `completed`. Otherwise it writes
                `status='dead_letter'` and
                `failure_code='merge_target_deleted'`, and the run calls
                `record_fallback(component='other',
@@ -4933,12 +5021,15 @@ collections, and `key` on `lake_upload_candidates`.
             keeps them, for manual recovery. A source retired before the
             delete is erased in full, with the target that held its
             content, as if the user had deleted the merged conversation
-            after the merge completed.
+            after the merge completed. A ceded source is erased by the
+            delete that tombstoned it, to that delete's scope, and no
+            further.
           - Deleted after the last source: a delete that lands after
             every source's tombstone committed is the same outcome with
             nothing left to refuse. Tombstones alone do not end the job:
             the drain finishes any tail still owed, and `completed` is
-            recorded only once `cleanup_settled` lists every source.
+            recorded only once every source is in `cleanup_settled` or
+            `ceded_sources`.
           - `finish` removes `merge_processing_job` from the target row
             in its own commit when the row exists.
           - A second merge that names this target as a source would
@@ -5151,7 +5242,9 @@ collections, and `key` on `lake_upload_candidates`.
      tombstoned, no processor effect for the target can land before a
      seal, every sealed
      run settles step 8 before it deletes a source, no source is retired
-     after the target's delete has committed, and a copy whose
+     after the target's delete has committed, no source is erased by the
+     merge beyond the scope of a delete that tombstoned it first, and a
+     copy whose
      outcome is still unknown is deleted by the reaper or the sweep
      whenever S3 completes it.
 - `erase_accepted_conversation` (`conversations.py:1544`): reached only when
@@ -5285,9 +5378,11 @@ adapter and moto S3:
     `proactivity_items` query, which runs after that source's row is deleted.
     Before recovery, assert that the source's tombstone exists. The job
     returns `recovery_pending`; `reconcile` answers `cleanup_requeued`;
-    `resume_source_cleanup` finds the source row gone, calls
-    `record_deletion`, which keeps that tombstone, and `delete_conversation`
-    for it. Assert that the source's seeded proactivity item ends scrubbed,
+    `resume_source_cleanup` finds the source row gone, its custody
+    transaction finds the job's own `retired_sources` entry and writes only
+    the lease renewal (the tombstone keeps its `deleted_at`), and the full
+    strict tail reruns keyed by the id. Assert that the source's seeded
+    proactivity item ends scrubbed,
     that a later custody `archive_capture_bytes` write for the source's id
     raises `CaptureDeleted`, and that `dispatch_merge_completed` ran once. With upstream's
     `continue` the item keeps its `content`, so the test fails.
@@ -5476,6 +5571,42 @@ adapter and moto S3:
       only (spy: no tail call for A or B), C's row and audio are gone,
       `cleanup_settled` lists A, B and C, and the job records
       `completed` with no `dispatch_merge_completed`.
+    - Ordinary source DELETE, target already deleted: A is retired and
+      in `cleanup_settled`; B and C each have a canonical memory, an open
+      dated action item, a photo and `chunks/` and `raw-live/` objects.
+      The loop is held before B's custody transaction and the target is
+      deleted (204, `target_deleted_at` written). Then
+      `DELETE /v1/conversations/{B}` with no `cascade` query (false) runs,
+      latched right after its `record_deletion` returns (step 2 of the
+      chain), so B's tombstone exists and B's row is present. The worker is stopped and the recovery run
+      drains. B's custody transaction finds no `retired_sources` entry
+      and a tombstone: it adds B to `ceded_sources` and writes nothing
+      else (write log). Spies show no `retract_conversation_memories`,
+      `delete_action_items_for_conversation`,
+      `delete_conversation_audio_files` or `delete_conversation` call for
+      B from the job, and B is absent from `retired_sources` and
+      `cleanup_settled`. C refuses and is intact. The job ends
+      `dead_letter` (C remains) with no completion. The latch is then
+      released: the user's delete removes B's screen frames and row, and
+      B's memory, action item and `chunks/` and `raw-live/` objects are
+      still there afterwards, as a non-cascade delete leaves them. Row-gone variant: the user's
+      non-cascade delete of B finishes before the recovery run, and the
+      run gives the same result for B (ceded, no tail call, not
+      settled, linked data retained).
+    - Ordinary source DELETE, target live: same fixture with no target
+      delete. B is ceded as above with its linked data retained, A and C
+      are retired and settled, and the job records `completed` and sends
+      `dispatch_merge_completed` once.
+    - Job-owned tombstone control: B's custody commit returns
+      (`retired_sources` lists A and B) and the worker stops before B's
+      step 2. The target is deleted, then
+      `DELETE /v1/conversations/{B}` (non-cascade) runs to the end: its
+      `create` meets `AlreadyExists` and keeps the job's tombstone, and
+      it removes B's row. The recovery run takes B's "Row gone" branch as
+      a replay and runs the full strict tail with the stored donor list:
+      B's memory is retracted, its action item and photo are gone, its
+      reminder cancel is sent, and the S3 stub lists no object under
+      B's prefixes. Then B is in `cleanup_settled`.
     - Normal sealed-merge control: no delete. Every source is retired,
       the job records `completed`, `merge_processing_job` is removed from
       the target in `finish`'s commit, and `dispatch_merge_completed` is
@@ -5490,12 +5621,20 @@ adapter and moto S3:
     partial-cleanup run; both fail. Four more for the restart cases: a
     continuation that ends at `target_deleted` before the drain leaves
     A's row and audio in the first restart case; a custody transaction
-    that checks `target_deleted_at` before it reads the tombstone refuses
-    A's replay with the same result; an end rule that reads tombstones
+    that checks `target_deleted_at` before it reads the job's
+    `retired_sources` entry refuses A's replay with the same result; an
+    end rule that reads tombstones
     (every source tombstoned means `completed`) records `completed` with
     C's row still present in run (a) of the second; and the five-attempt
     cap applied while a tail is owed dead-letters the failing-tail
-    variant with A's audio still stored. All four fail.
+    variant with A's audio still stored. All four fail. Three more for
+    ceded sources: a custody transaction that treats any existing
+    tombstone as a replay retracts B's memory and purges B's audio in the
+    ordinary-DELETE case; a settle that accepts a source missing from
+    `retired_sources` marks B settled in its row-gone variant; and a
+    "Row gone" replay that runs only `delete_conversation` settles B in
+    the job-owned control with B's memory and audio still stored. All
+    three fail.
   - All-discarded control: two completed discarded sources, run with and
     without `reprocess`, each stopped right after the seal and resumed. The
     target ends `completed` and still `discarded`, the job records
