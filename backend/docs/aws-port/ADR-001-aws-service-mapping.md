@@ -4316,6 +4316,21 @@ audio purge and the raw delete when `merged_into` is set (1083-1085,
 without opting in ("Sibling paths that reuse the chain"). The reminder
 cancels and the vector deletes stay logged: they hold no stored content in
 the port (push and Pinecone are cut).
+
+The strict donor branch does not depend on the route's `cascade`. Steps 7
+to 9 (`routers/conversations.py:1650-1658`) run after
+`_delete_conversation_under_gate`'s `if cascade:` block (1581-1640), so a non-cascade `DELETE` reaches
+the same helper through `delete_conversation_and_frame_evidence`
+(`services/conversation_frame_evidence.py:71-78`, with the raw inventory
+as `conversation_row`). Upstream also runs the donor branch in both modes,
+only without raising. In the port a donor failure under `cascade=false`
+gets the same answer as under `cascade=true`: 503 or 500, before the
+survivor's row is deleted, with the survivor's row and `sync_merged_from`
+still in place. `cascade=false` keeps only the survivor's own memories,
+action items and audio (steps 4 to 6 are skipped). Its donors are erased
+strictly in either mode. No test may assume a non-cascade `DELETE` logs a
+donor failure and goes on to delete the survivor's row.
+
 For each donor, in order:
 
 1. `record_deletion(donor)`: steps 2 and 2a again.
@@ -5636,13 +5651,17 @@ adapter and moto S3:
       (`sync_merged_from=[D]`, D with a row, a photo and `chunks/`
       objects). B's custody commit returns
       (`retired_sources={A: [], B: [D]}`) and the worker stops before B's
-      step 2. The target is deleted, then
-      `DELETE /v1/conversations/{B}` (non-cascade) runs to the end with
-      the S3 stub faulting D's audio purge and the adapter faulting D's
-      row delete: its non-strict donor branch logs both and continues,
-      its `create` meets `AlreadyExists` and keeps the job's tombstone,
-      and it removes B's row, so D's row and objects remain. The
-      recovery run takes B's "Row gone" branch as a replay; a spy on
+      step 2. The target is deleted. The row-gone state is then set up
+      through a fixture seam, not a route. The user's `DELETE` cannot
+      produce it with D still stored, because the donor branch is strict
+      in both cascade modes ("Donor branch"; see the route variant
+      below). The test deletes only the
+      `u/conversations/{B}` document through the adapter fixture's raw
+      document delete, which runs no donor branch, retraction or purge.
+      Before the recovery run, the test asserts that B's tombstone still
+      has the job's `deleted_at`, that `GET` on B answers 404, and that
+      D's row, D's photo and D's `chunks/` objects are all still present.
+      The recovery run takes B's "Row gone" branch as a replay; a spy on
       `delete_conversation_with_sync_sources` records
       `retired_donor_ids=[D]` and `conversation_row=None`, and the run
       raises no `AttributeError`. It runs the full strict tail: B's
@@ -5651,8 +5670,20 @@ adapter and moto S3:
       prefixes, and D's tombstone exists, `GET` on D answers 404 and no
       object is listed under D's prefixes. Then B is in
       `cleanup_settled`.
+      Route variant, row present: instead of the fixture delete,
+      `DELETE /v1/conversations/{B}` with no `cascade` query runs, with
+      the S3 stub answering `ServiceUnavailable` once on D's `chunks/`
+      purge. Its `create` meets `AlreadyExists` and keeps the job's
+      tombstone. D's strict donor branch raises, so the route answers
+      503. Then B's row and `sync_merged_from=[D]` are still present,
+      and so are D's row and `chunks/` objects. D's photo may already be
+      gone, because the donor order deletes photos before the audio. The
+      recovery run takes B's row-present replay. The spy records
+      `retired_donor_ids=[D]`, and the run ends as in the control above:
+      B and D erased, and B in `cleanup_settled`.
       Empty-list variant: B has no donor, so the custody commit stores
-      `retired_sources[B]=[]`. The same run passes
+      `retired_sources[B]=[]`. B's row is removed through the same
+      fixture seam. The same run passes
       `retired_donor_ids=[]`, walks no donor, raises nothing, and puts B
       in `cleanup_settled`, with no donor tombstone or donor delete
       written.
@@ -5683,13 +5714,16 @@ adapter and moto S3:
     `retired_sources` marks B settled in its row-gone variant; and a
     "Row gone" replay that runs only `delete_conversation` settles B in
     the job-owned control with B's memory and audio still stored. All
-    three fail. Two more for the donor list: a replay that passes
+    three fail. Three more for the donor list: a replay that passes
     `job['retired_sources'][B]` as `conversation_row` raises
     `AttributeError` on `.get('sync_merged_from')` in every run, so B
     never reaches `cleanup_settled` in the job-owned control or in its
     empty-list variant; and a row-gone replay that drops the stored list
     and walks only the absent row's `sync_merged_from` settles B with
-    D's row and objects still stored. Both fail.
+    D's row and objects still stored; and a donor branch that logs
+    failures when `merged_into` is unset (upstream's shape) answers 204
+    in the route variant and deletes B's row while D's `chunks/` objects
+    are still stored. All three fail.
   - All-discarded control: two completed discarded sources, run with and
     without `reprocess`, each stopped right after the seal and resumed. The
     target ends `completed` and still `discarded`, the job records
