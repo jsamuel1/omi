@@ -3232,18 +3232,20 @@ retained code makes on a storage blob or bucket:
 
 | GCS call | Retained callers | S3 adapter |
 | --- | --- | --- |
-| `upload_from_string` | audio chunks (`storage.py:803`, 816), the merged playback WAV (1731), speaker and owner prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), archive captures (`archive_capture_bytes`, 2543) | One PutObject with `Content-Length` and `ChecksumSHA256` |
+| `upload_from_string` | audio chunks (`storage.py:803`, 816), the merged playback WAV (1731), speaker and owner prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), archive captures (`archive_capture_bytes`, 2543) | One PutObject with `Content-Length` and `ChecksumAlgorithm=CRC32C`, conditioned by "Destination state" below |
 | `upload_from_filename` | `upload_multi_chat_files` (2363), `upload_postprocessing_audio` (483). The other file uploads in `storage.py` write buckets that stay unset | The file is read from disk and sent as one PutObject |
 | `upload_from_file` | `cap_hold.upload_held_audio` (`utils/sync/cap_hold.py:121`), reachable only with STT cap dispatch, which stays off | The stream is read to its end and sent as one PutObject. `chunk_size` is ignored |
-| `blob.open('wb')` | `upload_audio_chunks_batch` (`storage.py:1100-1107`) | A writer that spools into a `SpooledTemporaryFile` (8 MiB in memory, then a temporary file) and sends one PutObject on `close()`. An exception inside the `with` block discards the spool and sends nothing, as an unfinished GCS resumable upload leaves no object |
-| `copy_blob` | merge audio copy (`merge_conversations.py:778-782`), frame-request promotion (cut) | One CopyObject. The source is HEADed first, and a source over 5 GiB raises `ValueError` |
+| `blob.open('wb')` | `upload_audio_chunks_batch` (`storage.py:1100-1107`) | A writer that spools into a `SpooledTemporaryFile` (8 MiB in memory, then a temporary file) and sends one PutObject on `close()`, under the same destination rules as `upload_from_string` (create-only when a span sets `if_generation_match=0`, create-or-replace otherwise). An exception inside the `with` block discards the spool and sends nothing, as an unfinished GCS resumable upload leaves no object |
+| `copy_blob` | merge audio copy (`merge_conversations.py:778-782`: unconditional for a merge, `if_generation_match` 0 or the listed generation for a sync bridge at 822), frame-request promotion (cut) | One CopyObject with `MetadataDirective=REPLACE` and a fresh destination identity. The source is HEADed first, and a source over 5 GiB raises `ValueError`. Source and destination conditions are set separately (see "Copy to another key") |
 | `patch()` | `_backfill_chunk_metadata` (`storage.py:839`), `link_archive_captures` (2642), `audio_packs.link_conversations` (321) | One CopyObject onto the same key (see "Object identity") |
 | `compose` | `live_cap_staging.seal` (`utils/sync/live_cap_staging.py:551`), reachable only with STT cap dispatch | Raises `NotImplementedError`. Lifespan startup refuses `STT_CAP_DISPATCH_ENFORCEMENT=true` while the storage client is S3 |
 | `create_resumable_upload_session`, `rewrite` | the object lake (`object_lake.py:280`, `BUCKET_OBJECT_LAKE` unset) and a migration script that is not deployed | Raise `NotImplementedError` |
 
 A body over 5 GiB raises `ValueError` before any request is sent. Create-only
 semantics carry over unchanged: `if_generation_match=0` on any of these calls
-becomes `If-None-Match: *` on the one PutObject.
+becomes `If-None-Match: *` on the one PutObject, or `IfNoneMatch: *` on the
+one CopyObject. Every other caller precondition, and the absence of one, maps
+as in "Destination state" below.
 
 The adapter calls boto3 `put_object`, `copy_object`, `get_object`,
 `head_object`, `delete_object`, `list_objects_v2`, `list_object_versions`,
@@ -3305,53 +3307,120 @@ one conversation link.
 The `S3StorageClient` (`utils/other/s3_storage.py`, new) therefore mints and
 checks the identity itself:
 
-- **Minting.** Every PutObject sets `x-amz-meta-omi-generation` to a fresh random positive 63-bit integer
+- **Minting.** Every PutObject, and every CopyObject onto a different key,
+  sets `x-amz-meta-omi-generation` to a fresh random positive 63-bit integer
   (`secrets.randbits(63) or 1`), `x-amz-meta-omi-metageneration=1` and
-  `x-amz-meta-omi-created` (ISO 8601). A metadata patch is a CopyObject onto
-  the same key with `MetadataDirective=REPLACE`, the same content type and
-  storage class, the same `omi-generation` and `omi-created`, and
-  `omi-metageneration` plus one. Caller metadata keys that start with `omi-`
-  are refused. `Blob.generation`, `metageneration`, `time_created` and
+  `x-amz-meta-omi-created` (ISO 8601). A first write, a replacement with the
+  same bytes and a copy each get a generation that no earlier object at that
+  key had, as GCS gives each a new one. A copy to another key never carries the
+  source's `omi-*` values (see "Copy to another key"). A metadata patch is a
+  CopyObject onto the same key with `MetadataDirective=REPLACE`, the same
+  content type and storage class, the same `omi-generation` and `omi-created`,
+  and `omi-metageneration` plus one. Caller metadata keys that start with
+  `omi-` are refused. `Blob.generation`, `metageneration`, `time_created` and
   `metadata` come from HeadObject or GetObject response headers.
   `time_created` reads `omi-created`, because S3 `LastModified` resets on
   every copy.
-- **Create-only.** `if_generation_match=0` becomes PutObject
-  `If-None-Match: *`. This is exact.
+- **Checksums.** Every PutObject and CopyObject sends
+  `ChecksumAlgorithm=CRC32C`, and every HeadObject and GetObject sends
+  `ChecksumMode=ENABLED`. `Blob.crc32c` is the returned `ChecksumCRC32C`,
+  the base64 of the big-endian CRC32C, which is the format GCS uses. The sync
+  bridge copy skips a destination whose `crc32c` and size equal the source's
+  (`_same_object`, `merge_conversations.py:805-810`, and its `raced` branch at
+  823-830). Without the checksum every repeat bridge copy would overwrite an
+  identical destination and mint it a new generation. `md5_hash` stays `None`:
+  an SSE-KMS ETag is not an MD5, and no retained caller decides on it.
 - **Guarded read.** `download_as_bytes(if_generation_match=G)`, or a read of
   `Blob(name, generation=G)`, is one GetObject. The adapter compares the
   response's `omi-generation` with G before it returns the body, and raises
   `PreconditionFailed` on a mismatch. The body and the headers come from one
   response, so the check is exact and needs no lock.
-- **Mutation.** Every PutObject that is not create-only, every CopyObject and
-  every DeleteObject runs inside a per-object lock, conditional or not. With
-  multipart ruled out, these three calls and the create-only PutObject are
-  the only adapter calls that change what a reader of the key sees. The lock
-  is a short Aurora transaction: `SET LOCAL lock_timeout = '5s'`, then
-  `SELECT pg_advisory_xact_lock(hashtextextended('<bucket>/<key>', 0))`.
-  Inside it the adapter sends HeadObject and compares `omi-generation` and
-  `omi-metageneration` with any `if_generation_match`,
-  `if_metageneration_match` or `if_generation_not_match`. It then sends the S3
-  call with `If-Match` set to that HEAD's ETag. A 412 becomes
-  `PreconditionFailed`, a 404 (at HEAD or at the call) becomes `NotFound`, and a
+- **Serialization.** Every adapter mutation runs inside a per-key lock:
+  every PutObject (create-only included), every CopyObject and every
+  DeleteObject, conditional or not. With multipart ruled out, these are the
+  only adapter calls that change what a reader of a key sees. The lock is a
+  short Aurora transaction: `SET LOCAL lock_timeout = '5s'`, then
+  `SELECT pg_advisory_xact_lock(hashtextextended('<bucket>/<key>', 0))`. A
+  CopyObject between two keys takes both locks in the same transaction, in
+  ascending `<bucket>/<key>` order, so two opposite copies cannot deadlock. A
   lock timeout becomes `ServiceUnavailable`, which callers already retry. The
   transaction commits after the S3 response.
 
-This holds because every writer goes through the adapter, and the adapter
-writes each object in one request. Each `omi-*` bucket
+#### Destination state
+
+Inside the lock the adapter sends HeadObject on the destination, except for
+a create-only call, and chooses the S3 condition from two facts: the
+precondition the caller passed, and whether the key exists. An absent key is
+not an error in itself. Whether it is depends on the mode, as on GCS:
+
+| Mode (GCS call) | Retained callers | Key absent (HEAD 404) | Key exists |
+| --- | --- | --- | --- |
+| Create-or-replace: no precondition | merged playback WAV (`storage.py:1731`, absent on every cold cache), owner and speaker prompt embedding caches (1820, 1848, 1867), merge-failure markers (1927, 2089), the overwrite after a create-only conflict on different bytes (816), chat files (2363), post-processing audio (483), `blob.open('wb')` with no span (1100-1107), the merge copy (`merge_conversations.py:778`) | Create: `If-None-Match: *` (CopyObject `IfNoneMatch: *`) | Replace: `If-Match: <HEAD ETag>` (CopyObject `IfMatch`) |
+| Create-only: `if_generation_match=0` | chunk renditions (803), `blob.open('wb')` with a span (1097-1107), archive captures (2543), `audio_packs` packs and markers (105, 136), the bridge copy to an unlisted key (`merge_conversations.py:822`), `playback_cache` (79, 87), `audio_framed_projection` (46) | `If-None-Match: *` with no HEAD | S3 answers 412: `PreconditionFailed` |
+| Guarded overwrite: `if_generation_match=G`, G ≠ 0, optionally `if_metageneration_match=M` | `audio_packs` manifest, pack and link rewrites (112, 116, 180, 224, 228, 275, 313), the bridge copy over a listed key (822) | `PreconditionFailed` and no S3 call, because GCS answers 412 for a nonzero generation on a missing object | A counter differs: `PreconditionFailed`. Both equal: `If-Match: <HEAD ETag>` |
+| Patch: self-copy, any preconditions | `_backfill_chunk_metadata` (839), `link_archive_captures` (2642), `audio_packs.link_conversations` (321), the hold release (`account_deletion_operational_holds.py:212`) | `NotFound`: there is no object to patch | Compare the given counters, then CopyObject onto the key with `CopySourceIfMatch` and `IfMatch` both set to the HEAD ETag |
+| Delete, any preconditions | `delete_owner_bucket_prefix` (60, by `VersionId`), the archive erase (2562), `audio_packs` (184), single-key deletes such as `delete_owner_prompt_embedding_cache` (1870) | `NotFound`, which these callers ignore or expect | Compare the given counters, then DeleteObject with `If-Match: <HEAD ETag>` |
+
+`if_generation_not_match` and `if_metageneration_not_match` raise
+`ValueError`. No retained caller passes either.
+
+**Out-of-band changes.** With every adapter mutation of a key serialized, no
+adapter write lands between the HEAD and the conditional call. A 412, a 404 at
+the call, or a 409 `ConditionalRequestConflict` therefore means a lifecycle
+expiration or a writer outside the adapter. The adapter then sends a fresh
+HEAD and applies the table again, inside the same lock, at most twice. A
+create-or-replace call asked for its bytes to land whatever was there, so it
+retries until it lands. Every other mode answers from the table for what the
+new HEAD found: for example, a guarded overwrite whose object expired meanwhile
+becomes `PreconditionFailed`. A third conflict raises `ServiceUnavailable`.
+
+#### Copy to another key
+
+A GCS `copy_blob` reads the source's live generation, writes the destination
+under the destination's own preconditions, and gives the copy a new generation
+with the source's metadata. The adapter does the same in one CopyObject:
+
+- **Source.** HEAD the source under its lock. A missing source raises
+  `NotFound` before any destination check, as GCS answers 404. A source over
+  5 GiB raises `ValueError`. `if_source_generation_match` and
+  `if_source_metageneration_match` are compared with the HEAD when given; no
+  retained caller passes them. The request sends
+  `CopySourceIfMatch: <source HEAD ETag>`, so the bytes copied are the ones
+  that HEAD described.
+- **Destination.** The destination key follows "Destination state", with
+  `IfNoneMatch: *` or `IfMatch: <destination HEAD ETag>`. A merge copies into
+  a new conversation's prefix, so its destination is absent and it is a
+  create. A repeated bridge copy over an existing identical key is skipped by
+  its `crc32c` check before any request is sent.
+- **Identity.** `MetadataDirective=REPLACE` with the source's content type and
+  caller metadata, the source's `omi-*` keys removed, and a fresh
+  `omi-generation`, `omi-metageneration=1` and `omi-created`. The copy and its
+  source never share a generation, so a later guarded call on one cannot
+  match the other.
+
+A 412 on `CopySourceIfMatch` means the source changed out of band. It is
+retried with a new source HEAD under "Out-of-band changes".
+
+This holds because every writer goes through the adapter. Each `omi-*` bucket
 policy denies `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload`
-to every principal except `omi-task-role`. With all adapter mutations of one
-key serialized, no write can land between the HEAD and the conditional call,
-so the HEAD's `omi-generation` and `omi-metageneration` describe the object
-that call acts on. The ETag `If-Match` is the backstop against an out-of-band
-content change. Lifecycle expiration is the only other deleter. A later call
-then gets 404 or 412, which the callers already handle. The lock covers one key,
-so different keys never contend. At one user the cost is one Aurora round trip
-per object mutation.
+to every principal except `omi-task-role`. The HEAD's `omi-generation` and
+`omi-metageneration` therefore describe the object the conditional call acts
+on, and the ETag condition is the backstop against an out-of-band change.
+Lifecycle expiration is the only other deleter. The lock covers one key, or
+two for a copy, so different keys never contend. At one user the cost is one
+Aurora round trip per object mutation.
 
 Rejected alternatives:
 
 - ETag-only `If-Match`. It loses metadata updates and cannot tell a same-bytes
   replacement apart, as above.
+- Sending create-or-replace PutObjects unconditionally and outside the lock,
+  which is S3's default last-writer-wins. A same-bytes replacement landing
+  between another call's HEAD and its `If-Match` keeps the ETag, so that call
+  would act on an object whose `omi-generation` it never saw.
+- Treating a HEAD 404 as `NotFound` for every mode. A create-or-replace caller
+  such as the merged WAV cache expects the key to be absent on first use, and
+  its swallowed error would leave playback `pending` for good.
 - Bucket versioning with `VersionId` as the generation. An overwrite keeps the
   old version, so a pack rewrite during erasure would retain the erased bytes
   as a noncurrent version. Upstream's erasure contract requires versioning off.
@@ -3554,6 +3623,37 @@ DELETE.
   conversation ids and `omi-metageneration=3`. A delete under a stale
   `if_metageneration_match` refuses. `owner_storage_write_gate` calls
   `external_write_fence` for an `S3Bucket` and not for a test fake.
+- Write modes, one case per row of "Destination state", with the fence
+  engaged throughout (moto, plus a scripted stub where moto cannot answer 409):
+  - First write: `_upload_to_cache` onto an absent `merged/` key sends one
+    PutObject with `If-None-Match: *` and no `If-Match`, raises nothing, and
+    leaves an object with a fresh `omi-generation` and `omi-metageneration=1`.
+    The same holds for `upload_from_filename` (a chat file) and for an
+    unconditional `blob.open('wb')`.
+  - Overwrite: the same call onto an existing key with identical bytes sends
+    `If-Match` with the old ETag and leaves a different `omi-generation`.
+  - Out of band: a stub that answers the first conditional PutObject 404
+    (lifecycle removed the key after the HEAD) and then accepts. The write
+    lands, created with `If-None-Match: *`. A stub that answers 409 three
+    times raises `ServiceUnavailable`.
+  - Create-only onto an existing key raises `PreconditionFailed`, and the
+    chunk writer's fallback (`storage.py:816`) then replaces it with `If-Match`.
+    A span `blob.open('wb')` onto an existing key raises at `close()` and leaves
+    the existing `omi-generation` unchanged.
+  - Guarded overwrite: a nonzero `if_generation_match` on an absent key, and a
+    stale one on an existing key, raise `PreconditionFailed` and send no
+    PutObject. The current one replaces the object.
+  - Patch and delete on an absent key raise `NotFound` and send no request
+    after the HEAD.
+  - Copy: a merge copy into an absent key sends `CopySourceIfMatch` with the
+    source ETag and `IfNoneMatch: *`. The copy has the source's content type
+    and caller metadata, `omi-metageneration=1`, and an `omi-generation` that
+    differs from the source's. A copy onto an existing key sends `IfMatch`. A
+    bridge copy with `if_generation_match=0` onto an identical existing key
+    raises `PreconditionFailed` inside the helper and counts `raced`, and a
+    repeat bridge copy over an identical listed key sends no CopyObject. A
+    missing source raises `NotFound` before any destination call. Copies A→B
+    and B→A started together both finish.
 
 ### Cascade conversation delete: the synchronous chain
 
@@ -3605,13 +3705,18 @@ result, `record_deletion` purges batch rows inline.
 | 2a. `purge_batch_owner(uid, conversation_id=…)` (`database/batch_pipeline_purge.py:161-218`), called from `record_deletion` | Data-plane seam. Checks the tombstone, then for `batch_pipeline_prod` and `batch_pipeline_dev` pages `owner_key ==` over `jobs`, `results`, `artifacts`, `projections`, `intakes`, `shadow_jobs`, `coalesce_groups`, `coalesce_sources` and `coalesce_heads`, plus the `artifacts` `owner_id ==` fallback: 20 equality queries with `start_after` and `limit(100)` | Batch admission is off and no port path writes these collections, so every query returns no rows. `delete_batch_object` is never called, and `BUCKET_BATCH_PIPELINE` is never read. `purge_jobstore_owner` and `mirror_refresh` return at once, because `BATCH_JOBSTORE_MODE` is unset (`database/jobstore/dual_store.py:742-752`) | Adapter error: 500, retried as step 2 |
 | 3. `delete_owner_prompt_embedding_cache` (1579, `utils/other/storage.py:1870`) | `BUCKET_PRIVATE_CLOUD_SYNC` is set, so this is one adapter DeleteObject of `audio/{uid}/{cid}/owner-prompt-embeddings.v1.enc` under the per-object lock. A HEAD 404 becomes `NotFound`, which the helper ignores | n/a | S3 error or lock timeout: 500 |
 | 4. Memory retraction: `retraction_can_be_skipped`, then `retract_conversation_memories` (1587-1610) | `u/memory_items`, `u/memory_operations` and the canonical ledger documents, through the route's `db` client | n/a | `ConversationReplacementConflictError`: 503. Gate errors: 409 |
-| 5. Linked action items (1612-1628) | Read, then delete, `u/action_items` for the conversation. For each open dated item, `sync_action_item_reminder` calls `_send_to_user` (`utils/notifications.py:246`), which reads `account_deletions/{uid}` and the user's tokens | Push is cut, no token is stored, so `_send_to_user` returns 0 before any FCM call. `delete_action_item_vectors_batch` returns at `index is None` (`database/vector_db.py:1215`) | Adapter error: 500. The reminder call is not wrapped, but with no tokens it reaches no provider |
+| 5. Linked action items (1612-1628) | Read, then delete, `u/action_items` for the conversation (`delete_conversation_documents`, `database/action_items.py:1686-1716`). After the batch commit it runs `purge_source_items(source_kind='action_item')` for each deleted id (1713; the query and transaction are described in step 8d.3) and bumps the list-cache version in Valkey (`bump_action_items_list_version`, fail-open). For each open dated item, `sync_action_item_reminder` calls `_send_to_user` (`utils/notifications.py:246`), which reads `account_deletions/{uid}` and the user's tokens | No port path creates proactivity items (step 8d.3), so each per-item query returns nothing. Push is cut, no token is stored, so `_send_to_user` returns 0 before any FCM call. `delete_action_item_vectors_batch` returns at `index is None` (`database/vector_db.py:1215`) | Adapter error: 500. The proactivity purge and the reminder call are not wrapped. A retry does not revisit item ids whose rows the failed attempt already deleted; that is upstream behavior, and in the port there is no derived item for it to miss |
 | 6. Canonical snapshot and audio task (1632-1640) | `BUCKET_CANONICAL_AUDIO` is unset, so no `sync_merged_from` read here. `delete_privacy_conversation_audio` is queued as a background task | n/a | Raises only after the 204 |
 | 7. `delete_conversation_screen_frames` (1650, `utils/screen_frames/store.py:54`) | Reads `u/conversations/{id}/screen_frames` and deletes its documents | The `screen_frames` router is cut and nothing writes that subcollection, so it is empty and no storage call is made. `BUCKET_SCREEN_FRAMES` would matter only for an existing frame | Adapter error: 500 |
 | 8a. Frame evidence inventory (`services/conversation_frame_evidence.py:58-68`) | `u/conversations/{id}/photos` storage ids and `frame_requests` storage ids, then `persist_conversation_frame_deletion_outbox` | `frame_requests` is cut and the necklace has no camera, so both lists are empty and the outbox write loops zero times. The pixel-delete loop (81-86) never reaches the unset `BUCKET_FRAME_REQUESTS*` | Adapter error: 500 |
 | 8b. Raw inventory: `get_conversation_raw_snapshot` (71-75) | `u/conversations/{id}`, read for `sync_merged_from` donors | n/a | Any error becomes `LakeFetchError`: 503 "Conversation storage deletion is busy, please retry" |
 | 8c. Lake teardown: `lake_wipe.purge_conversation_lake_objects` (`utils/other/lake_wipe.py:43-74`) for the conversation and each donor | Data-plane seam. `_fence_conversation_uploads` runs a transaction on `u/deleted_conversations/{id}`: it exists after step 2, and for a donor it is created. `delete_entity_upload_candidates` (`utils/other/object_lake.py:590-635`) then runs one key-range query on `lake_upload_candidates` for its only data class (`key >= v1/spaces/{uid}/transcript/{id}/` and `<` its successor) | `BUCKET_OBJECT_LAKE` is unset, so `delete_space_entity` is skipped. The candidate purge still runs, as upstream requires ("An absent bucket must not strand existing owner-derived Firestore intents", `lake_wipe.py:37`). No lake writer is admitted (`write_admitted`, `config/object_lake.py:72-81`), so every query is empty, and no storage, resumable-session or KMS call is made | Any adapter error becomes `LakeFetchError`: a retryable 503, not an inert cut. The app shows a failed delete, and the user's retry runs the chain again |
-| 8d. `delete_conversation_with_sync_sources` (`utils/conversations/merge_conversations.py:929-975`) | Donor branch below. Then `conversations_db.delete_conversation` (`database/conversations.py:2594`): `speaker_auto_enroll.retract_conversation` (a `u/people` transaction under `external_write_fence`), `leave_capture_group`, every subcollection through `list_collection_ids` and a recursive delete, the row itself, `stop_quiet_check_for_conversation` (`conversation_finalization_jobs`) and `u/transcript_corrections/{id}`. Then `record_survivor_deleted` (a metric that never raises) and the folder count refresh (`u/folders`, errors logged) | `processing_backlog.remove` is skipped, because STT cap dispatch is off | Adapter error: 500 |
+| 8d. `delete_conversation_with_sync_sources` (`utils/conversations/merge_conversations.py:929-975`) | Donor branch below. Then `conversations_db.delete_conversation` (`database/conversations.py:2594-2631`) for the survivor, steps 8d.1 to 8d.5 in that order. Then `record_survivor_deleted` (a metric that never raises) and the folder count refresh (`u/folders`, errors logged) | n/a | As each sub-step |
+| 8d.1. Row and children (2603-2620) | `speaker_auto_enroll.retract_conversation` (a `u/people` transaction under `external_write_fence`), `leave_capture_group` (errors logged), every subcollection through `list_collection_ids` and a recursive delete, the row itself, `stop_quiet_check_for_conversation` (`conversation_finalization_jobs`) and `u/transcript_corrections/{id}` | `processing_backlog.remove` is skipped, because STT cap dispatch is off | Adapter error: 500 |
+| 8d.2. `invalidate_people_stats_cache(uid)` (2621, `database/people_stats_cache.py:201-210`) | One Valkey `SET` of the uid's people-stats generation key with its TTL, through `create_bounded_redis_client` (TLS as in "Valkey: TLS on every client") | `REDIS_DB_HOST` is set, so it runs | Best effort: a Valkey error is logged and counted by `_record_uncached`, never raised. Entries under the old generation then expire by TTL |
+| 8d.3. `purge_source_items(source_kind='conversation')` (2622-2624, `database/proactivity.py:711-727`) | Through the route's `db` client, so the Aurora adapter. Streams `u/proactivity_items` where `source_id == {id}`. For each hit, one transaction reads the item and `u/conversations/{id}` (already deleted, so not visible), then rewrites the item with `content` removed, `state='suppressed'` and `terminal_reason='source_deleted'`. The content-free row stays as cost evidence | No port path creates items: `claim_item` (`database/proactivity.py:100`) is reached only through `utils/proactivity.py`, which only `llm_gateway/gateway/proactivity_budget.py` imports, and the port does not deploy the LLM gateway (see "LLM: Bedrock through `langchain-aws`"). The query runs on every delete anyway and returns no rows | Not wrapped. An adapter error on the query or in a transaction raises, and the route answers 500 after the row is gone. The user's retry runs the chain again: `record_deletion` keeps the tombstone, the row read is empty, and `delete_conversation` reruns 8d.1 to 8d.5, so this purge runs again |
+| 8d.4. Second subcollection sweep (2625-2630) | `list_collection_ids` and a recursive delete again, for a child that a writer committed after reading the parent just before the delete | n/a | Adapter error: 500, rerun on retry |
+| 8d.5. `_delete_conversation_search_index` (2631, 831-840) | `delete_conversation_index_doc` returns at `typesense_configured()` (`utils/conversations/typesense_index.py:329`) | `TYPESENSE_HOST` is unset, so no Typesense call | Fail-open: any error is logged |
 | 8e. Frame-request rows: `delete_frame_requests_for_conversation` (87) | `frame_requests` rows for the conversation (none) | Cut as 8a | Adapter error: 500 |
 | 9. Vectors (1657-1658) | `delete_vector` returns at `index is None` (`vector_db.py:328`). `delete_transcript_chunk_vectors` returns before `_account_external_data_write` touches Firestore (`vector_db.py:73-74`, 1375) | Pinecone cut | none |
 | 10. `record_product_event`, then 204 | Best-effort in-process metric (`utils/product_metrics.py:235`) | n/a | none |
@@ -3627,7 +3732,28 @@ result, `record_deletion` purges batch rows inline.
    and `delete_conversation_audio_files(uid, donor)`. This last call is
    synchronous: the S3 prefix purges, including the multipart drain, run
    before the 204, and their errors are logged. Then `delete_vector` and a raw
-   `delete_conversation`.
+   `delete_conversation` for the donor, which runs steps 8d.1 to 8d.5 for it:
+   row and children, the people-stats bump, the donor's proactivity purge, the
+   second sweep and the Typesense hook. Without `merged_into`, an error there
+   is logged and not raised (`merge_conversations.py:1095-1107`), and the
+   survivor's delete then answers 204. A user retry cannot reach that donor
+   again, because the survivor's row and its `sync_merged_from` are gone. This
+   is upstream behavior. It leaves nothing behind in the port, because no
+   proactivity item exists (step 8d.3) and every other donor store is erased
+   by an earlier step. A card that deploys a proactivity producer must make a
+   donor purge failure raise first.
+
+The tombstones stay. `record_deletion` creates `u/deleted_conversations/{id}`
+for the survivor and each donor, and no step of the chain deletes them: they
+are the fence that refuses a late write for a deleted id. The lake teardown
+relies on them (`_fence_conversation_uploads`, `lake_wipe.py:58-74`, which
+creates a missing one and never removes one), and so does the archive writer
+(`archive_capture_bytes`, `storage.py:2540` and 2556, which refuses a custody
+capture for a tombstoned conversation and erases the generation it just wrote
+if the tombstone appeared during the write). A tombstone holds no transcript or
+audio: `_tombstone_payload` (`conversation_tombstones.py:50-58`) keeps only
+the conversation id, `deleted_at`, `created_at` and the from-segments client
+session id.
 
 The donors' lake candidates are fenced and checked in step 8c.
 
@@ -3651,9 +3777,14 @@ collections, and `key` on `lake_upload_candidates`.
   `_delete_conversation_and_related_data(source, merged_into=new)`
   (`merge_conversations.py:464`), and recovery uses `delete_merged_source`
   (1194). That is the donor branch, with `merged_into` set, so an audio purge
-  failure raises and the job's recovery owns the retry. It also runs
+  failure, or a failure in the source's steps 8d.1 to 8d.5 (its proactivity
+  purge included), raises and the job's recovery owns the retry. It also runs
   `delete_conversation_with_sync_sources` for the source's own donors, which
-  repeats steps 2 and 2a for each. It does not call steps 7 or 8c.
+  repeats steps 2 and 2a for each. It does not call steps 7 or 8c. Before the
+  deletes, the job copies each source's chunks into the new conversation's
+  `chunks/` prefix (`merge_conversations.py:741`). Those keys are absent, so
+  each copy is a CopyObject create with `IfNoneMatch: *` and its own fresh
+  `omi-generation` (see "Copy to another key"). The sources' tombstones stay.
 - `erase_accepted_conversation` (`conversations.py:1544`): reached only when
   `accepts_conversation_deletes()` is true, so not in the port.
 - `routers/developer.py:2521-2530` repeats steps 2 and 8. The `developer`
@@ -3666,10 +3797,21 @@ adapter and moto S3:
 
 - A conversation with memories, two linked action items (one open and dated),
   a staged `from_segments_chunks` row, an owner prompt embedding object, a
-  `transcript_corrections` row, and one merge donor. The delete answers 204.
-  Assert that the tombstone, both rows and the donor row, the chunk row and the
-  embedding object are gone, that no FCM, Pinecone, KMS or GCS call was made,
-  and that the batch and lake queries ran and returned nothing.
+  `transcript_corrections` row, and one merge donor. Seed one
+  `u/proactivity_items` row with `content` for the conversation, one for the
+  donor and one for the open action item. The delete answers 204. Assert that
+  the survivor and donor rows and their subcollections, both action items, the
+  chunk row, the corrections row and the embedding object are gone, and that
+  each proactivity row remains with no `content`, `state='suppressed'` and
+  `terminal_reason='source_deleted'`. Assert that `u/deleted_conversations`
+  still holds the survivor's and the donor's tombstones. Assert that no FCM,
+  Pinecone, KMS, Typesense or GCS call was made, that the people-stats
+  generation key changed in Valkey, and that the batch and lake queries ran
+  and returned nothing.
+- Late write after the delete: an `archive_capture_bytes` call with
+  `custody_schema='audio_custody_v1'` for the survivor's id, and one for the
+  donor's, each raise `CaptureDeleted` and leave no `raw-live/` object. A
+  second `purge_conversation_lake_objects` call keeps both tombstones.
 - The same delete with `BUCKET_BATCH_PIPELINE` and `BUCKET_OBJECT_LAKE` unset,
   and with two seeded rows for the conversation: a `batch_pipeline_prod_jobs`
   row with no object reference, and a `lake_upload_candidates` row with no
@@ -3679,11 +3821,19 @@ adapter and moto S3:
   buckets do not skip these purges.
 - Fault injection, one run each: an adapter `ServiceUnavailable` on the
   `lake_upload_candidates` query answers 503, and on the raw snapshot read
-  answers 503. A held gate answers 409 after 20 s. A retry after each answers
-  204.
+  answers 503. A held gate answers 409 after 20 s. An adapter
+  `ServiceUnavailable` on the survivor's `proactivity_items` `source_id` query
+  answers 500 with the row already deleted and the tombstone kept, and on the
+  item's purge transaction likewise. A retry after each answers 204, and after
+  the proactivity faults the seeded item ends scrubbed as above. A Valkey error
+  on the people-stats bump does not change the 204.
 - A merge job over two sources, one with a sync donor. Assert that each source
-  and donor goes through the donor branch and that the donor's tombstone
-  exists.
+  and donor goes through the donor branch, that the source and donor
+  tombstones all exist afterwards, and that each copied chunk in the new
+  conversation was created with `IfNoneMatch: *` and has an `omi-generation`
+  different from its source's. With an adapter `ServiceUnavailable` on one
+  source's `proactivity_items` query, the job raises into its recovery, and the
+  recovery's retry completes the delete.
 
 ### Playback audio: inline cold build
 
@@ -3735,9 +3885,12 @@ The cold build for one file (`get_or_create_merged_audio`,
    metadata `expires_at` (now plus 3 days) and `audio_file_id`, and writes
    inside `owner_storage_write_gate`. On S3 that gate now calls
    `external_write_fence`, which reads `account_deletions/{uid}` and
-   `legal_hold_deletion_gates/{uid}` in Aurora. The PutObject runs under the
-   per-object lock and gets a fresh `omi-generation`. An upload failure is
-   logged, not raised. The signer then finds no object and the file stays
+   `legal_hold_deletion_gates/{uid}` in Aurora. The call has no precondition,
+   so it is a create-or-replace (see "Destination state"): on a cold cache the
+   HEAD finds no object and the PutObject is sent with `If-None-Match: *`; over
+   an expired WAV it is sent with `If-Match` on that WAV's ETag. Either way it
+   runs under the per-object lock and gets a fresh `omi-generation`. An upload
+   failure is logged, not raised. The signer then finds no object and the file stays
    `pending`.
 6. **Sign.** `_get_signed_url` (2284) checks the Valkey URL cache
    (`get_cached_signed_url`), presigns with the task role at the capped
@@ -3751,11 +3904,15 @@ lifecycle rule on `merged/` (3 days) removes the cache objects that
 
 **Tests** (the storage card): with an empty `merged/` prefix and seeded
 `chunks/` objects (one `.enc`) plus one `raw-live/` pack, `GET /urls` returns
-the first file `cached` with a presigned S3 URL. The merged WAV exists with
-`expires_at` and `omi-generation`, and the URL is in Valkey. The second file
+the first file `cached` with a presigned S3 URL. The merged WAV was created by
+one PutObject with `If-None-Match: *`, it has `expires_at` and
+`omi-generation`, and the URL is in Valkey. The second file
 is `pending` and is cached after the executor drains. `POST /precache` on the
 same empty cache answers `started`, and afterwards every file's WAV exists.
 A second `GET /urls` then answers every file `cached` without listing chunks.
+With one WAV's `expires_at` moved into the past, the next `GET /urls` rebuilds
+it and replaces it with `If-Match` on the old ETag, and the new object has a
+different `omi-generation`.
 An account deletion in progress makes the write refuse and leaves the file
 `pending`.
 
