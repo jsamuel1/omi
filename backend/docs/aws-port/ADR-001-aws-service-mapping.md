@@ -3190,7 +3190,7 @@ plaintext DSN is then refused by the server rather than accepted.
 | Valkey | `omi-valkey`, `cache.t4g.micro`, one node, cluster mode disabled, TLS and AUTH on |
 | Secrets Manager | see below |
 | SQS | `omi-s3-object-created` (standard, SSE-SQS, 14-day retention, visibility 60 s, redrive to `omi-s3-object-created-dlq` after 5 receives; queue policy admits `s3.amazonaws.com` for the `omi-*` bucket ARNs in account 717494614307 only). Each `omi-*` bucket's notification configuration sends `s3:ObjectCreated:*` to it. `omi-task-role` gets `sqs:ReceiveMessage`, `DeleteMessage` and `GetQueueAttributes` on the queue. CloudWatch alarm `omi-s3-object-created-dlq-visible` on `ApproximateNumberOfMessagesVisible > 0`. Consumed by the late-object reaper ("S3 writes whose outcome is unknown") |
-| Logs | CloudWatch log groups `/ecs/omi-backend` and `/ecs/omi-pusher`, 30-day retention. Metric filter and alarm `omi-s3-erased-prefix-sweep-stuck` on `/ecs/omi-backend`: the ledger sweep's tick line with `lag_seconds > 86400` or `failing_rows > 0` ("S3 writes whose outcome is unknown") |
+| Logs | CloudWatch log groups `/ecs/omi-backend` and `/ecs/omi-pusher`, 30-day retention. Metric filter and alarm `omi-s3-erased-prefix-sweep-stuck` on `/ecs/omi-backend`: the ledger sweep's tick line with `lag_seconds > 86400` or `failing_rows > 0` ("S3 writes whose outcome is unknown"). Metric filter and alarm `omi-merge-retired-source-tail-stuck` on `/ecs/omi-backend`: any `merge_retired_source_tail_owed` line, which `begin_recovery` logs from a merge job's fifth attempt while a retired source's cleanup is still owed ("Sibling paths that reuse the chain") |
 | IaC | a new CDK app under `infrastructure/aws/`. The existing `infrastructure/opentofu` targets GCP only |
 
 Tasks run in public subnets with public IPs so they reach Bedrock, Transcribe,
@@ -4172,7 +4172,7 @@ as erasing whatever S3 later completes under an erased prefix, keeps a
 recovery without an end date: the ledger sweep visits every row whatever
 its age ("S3 writes whose outcome is unknown").
 
-Five more rules came out of review of those mechanisms:
+Six more rules came out of review of those mechanisms:
 
 - Authority is checked at the first durable effect, not the last. An
   erasure's first commit that names its conversation (the
@@ -4209,6 +4209,15 @@ Five more rules came out of review of those mechanisms:
   writes a row at the target id. Processing outcome is a separate
   question: a `failed` or `degraded` target still holds the merged
   transcript and audio, so it is a live holder.
+- A receipt of an irreversible intent is not proof its cleanup finished.
+  A source tombstone commits before the strict tail that erases the
+  source's row, audio and linked data, so the job records each tail's
+  end separately (`cleanup_settled`) and ends only on those entries. A
+  terminal outcome that stops new erasures (a deleted target) still
+  drains every erasure already committed before it settles, a replay of
+  a committed tombstone is never refused, and a job that still owes one
+  is retried without an attempt cap rather than handed to manual
+  recovery ("Custody of the sources").
 
 The chain keeps upstream's cleanup steps even where the port disables the
 provider that feeds them. Disabling a route or a writer does not disable the
@@ -4521,7 +4530,10 @@ collections, and `key` on `lake_upload_candidates`.
   - Row gone: upstream skips the source (`if source is None: continue`,
     117-118), so a failure after the source's row delete was never retried.
     **Port change:** it calls `record_deletion(owner, cid)`, then
-    `conversations.delete_conversation(owner, cid)`, and continues. The
+    `conversations.delete_conversation(owner, cid)`, records the source in
+    the job's `cleanup_settled` (item 6 of the processing obligation), and
+    continues. A source whose tombstone exists is never treated as
+    finished until that entry commits. The
     tombstone already exists, because step 1 committed before the row was
     deleted, and the call keeps it. The call reruns only the idempotent tail
     keyed by that id (the row delete is a no-op), and needs no binding check:
@@ -4533,7 +4545,21 @@ collections, and `key` on `lake_upload_candidates`.
 
   The job record is the retry authority until every source settles, and
   after five attempts `begin_recovery` dead-letters it for manual recovery
-  (`conversation_merge_jobs.py:216-226`). Recovery reaches
+  (`conversation_merge_jobs.py:216-226`), with one port exception. A source
+  whose tombstone the job has committed or adopted is listed in the job's
+  `retired_sources`, and one whose strict tail has finished is listed in
+  `cleanup_settled` ("Custody of the sources", item 6 of the processing
+  obligation). While `retired_sources` names an id that `cleanup_settled`
+  does not, the cap does not apply: `begin_recovery` requeues the job as
+  for any `source_cleanup` attempt (`reconcile_after_at = now + LEASE`,
+  600 s), without a limit, as its rollback branch already does (237-249).
+  A committed tombstone is an irreversible decision to erase that source,
+  and manual recovery cannot undo it; dead-lettering would leave the
+  erasure owed with no runner. From the fifth attempt on, `begin_recovery`
+  logs `merge_retired_source_tail_owed` with the job id and attempt count,
+  and the metric-filter alarm `omi-merge-retired-source-tail-stuck`
+  (Hosting) fires on it. The cap still dead-letters a job whose owed set is
+  empty, which leaves only untombstoned sources, each intact. Recovery reaches
   `resume_source_cleanup` through `reconcile` and the in-process dispatcher
   ("Durable finalization"). Before the deletes, the job copies each source's
   chunks into the new conversation's `chunks/` prefix
@@ -4681,8 +4707,10 @@ collections, and `key` on `lake_upload_candidates`.
           ("Sibling paths that reuse the chain"), and
           `dispatch_merge_completed`. While `target_processing` is
           `pending` or `running` no source is deleted and no completion
-          is sent. A settle that ends at `target_deleted` ends the
-          continuation there: no webhook, no source loop and no
+          is sent. A settle that ends at `target_deleted` runs only item
+          6's drain, which finishes the strict tail of every source whose
+          tombstone already exists and touches no other source, and then
+          ends the job: no webhook, no new source retirement and no
           completion (item 6).
        3. Settle processing. The target's `processing_admitted_at` cannot
           say whether a processor is running: `create_processing_conversation`
@@ -4704,9 +4732,11 @@ collections, and `key` on `lake_upload_candidates`.
             `u/deleted_conversations/{merge_target_id}` exists. The user
             deleted the merged conversation after the seal, an ordinary
             delete of a kept conversation, and the job can no longer
-            retire anything. Step 8 does not run, and the job ends at
-            `target_deleted` (item 6), which is not a success. This case
-            is checked first, whatever `target_processing` holds.
+            retire anything new. Step 8 does not run, and the job goes
+            to item 6's target-deleted outcome, which first drains the
+            cleanup of the sources already retired and then ends the job
+            without success. This case is checked first, whatever
+            `target_processing` holds, and it never skips the drain.
           - `target_processing` is `pending` and the target is
             `processing`: no attempt was ever claimed,
             whatever the stub's timestamp says. It claims one and runs step
@@ -4777,7 +4807,12 @@ collections, and `key` on `lake_upload_candidates`.
           `recovery_pending`, and the next run settles again.
        4. `finish` (`conversation_merge_jobs.py:182-194`) also refuses a job
           whose `target_processing` is `pending` or `running`, so no path
-          marks the job `completed` while processing is owed.
+          marks the job `completed` while processing is owed, and a job
+          whose `cleanup_settled` does not list every id in
+          `conversation_ids`, so no path marks it `completed` while a
+          source's cleanup is owed. The target-deleted dead-letter
+          (item 6) likewise refuses while `retired_sources` names an id
+          that `cleanup_settled` does not.
        5. The crash-orphan sweep yields to the obligation.
           `get_stale_processing_orphan_candidates` and
           `_complete_orphan_conversation_txn` skip a row whose
@@ -4813,46 +4848,97 @@ collections, and `key` on `lake_upload_candidates`.
             "Sibling paths that reuse the chain", and the "Row gone"
             branch), runs as `record_deletion(uid, source,
             merge_custody=(job_id, epoch))`. Its transaction reads the
-            job document, checks `owned` at the epoch, refuses with
-            `MergeTargetDeleted` when `target_deleted_at` is set, reads
-            the target row and refuses when it is absent or `deleted`,
-            and renews the lease, which writes the job document. The
-            target's delete writes that document too, so the two
-            commits conflict on it in the adapter's `SERIALIZABLE`
-            transactions: the second to commit aborts with `Aborted`,
-            and the SDK retry rereads the job. A source tombstone that
-            commits first was decided while the target held the
-            source's content, and that source's retirement runs to the
-            end. A target delete that commits first makes every later
-            source's check refuse. A source whose tombstone already
-            exists is a replay of a decision made earlier and continues
-            (`AlreadyExists`, as today).
+            job document and checks `owned` at the epoch, then reads the
+            source's tombstone `u/deleted_conversations/{source}`.
+            - No tombstone: this would be a new retirement. It refuses
+              with `MergeTargetDeleted`, writing nothing, when
+              `target_deleted_at` is set, or when the target row it
+              reads is absent or `deleted`. Otherwise it creates the
+              tombstone (steps 2 and 2a as before), adds the source to
+              the job's `retired_sources` and renews the lease, all in
+              one commit, which writes the job document.
+            - Tombstone exists: the decision to erase this source was
+              already made, by an earlier run of this job or by the
+              user's own `DELETE` of the source. It is a replay. It does
+              not check the target, keeps the tombstone (`AlreadyExists`,
+              as today), adds the source to `retired_sources` if it is
+              not there, and renews the lease. The retirement then runs
+              its strict tail to the end whatever the target's state.
+              Refusing here would strand a committed erasure halfway:
+              the tombstone fences the source's late writers, but its
+              row, audio, photos, action items and memories would stay.
+            The target's delete writes the job document too, so a new
+            retirement's commit and the delete conflict on it in the
+            adapter's `SERIALIZABLE` transactions: the second to commit
+            aborts with `Aborted`, and the SDK retry rereads the job and
+            the tombstone. A source tombstone that commits first was
+            decided while the target held the source's content, and that
+            source's retirement runs to the end. A target delete that
+            commits first makes every later new retirement refuse.
+          - Each source's tail settles on the job. When a source's strict
+            tail returns (step 2 of "Sibling paths that reuse the
+            chain", or the "Row gone" branch's `delete_conversation`),
+            one owned transaction adds the source to the job's
+            `cleanup_settled` with the lease renewal. The tombstone
+            records the decision; only this entry records that its
+            cross-store cleanup finished. The tail is idempotent ("Donor
+            branch"), so a stop before this commit reruns it. The tail
+            does not need the target: `BUCKET_CANONICAL_AUDIO` is unset,
+            so `merged_into` only selects the strict branch and is passed
+            down (`storage.py:1245-1247`), and 8d.1's transaction skips
+            the journal entries the merge moved to the target, which the
+            target's own delete already erased (absent entries are
+            skipped).
           - Outcome. On `MergeTargetDeleted`, or when step 3 finds the
-            target deleted, one owned transaction writes
-            `target_processing='target_deleted'`, `status='dead_letter'`
-            and `failure_code='merge_target_deleted'` on the job,
-            removes `merge_processing_job` from the target row if it
-            still exists, and the run calls `record_fallback(component='other',
-            from_mode='conversation_merge', to_mode='manual_recovery',
-            reason='other', outcome='degraded')` and answers
-            `manual_recovery`. That is the terminal state upstream
-            reaches after five refused attempts, reached on the first.
-            No held webhook and no `dispatch_merge_completed` is sent.
-            Nothing is written at the target id; its tombstone stays
-            and its delete chain finishes as for any conversation. Every
-            source not yet tombstoned keeps its row, `merging` status,
-            binding, `chunks/` and `raw-live/` audio, as upstream's
-            dead-letter keeps them, for manual recovery. A source retired
-            before the delete is gone with the target that held its
+            target deleted, the run settles in three owned steps.
+            1. Mark. One owned transaction writes
+               `target_processing='target_deleted'` on the job, which
+               stays sealed (`phase='source_cleanup'`) and not terminal,
+               so the job record keeps its retry authority.
+            2. Drain. The run walks `job['conversation_ids']` in order
+               and sends each source through the custody transaction
+               above. A source with no tombstone refuses with
+               `MergeTargetDeleted` and nothing written, and the drain
+               leaves it untouched and moves on. A source with a
+               tombstone is a replay: unless `cleanup_settled` already
+               lists it, it runs its strict tail (the "Row present" or
+               "Row gone" branch, with the binding check as there) and
+               then its `cleanup_settled` commit. Any failure raises, the
+               run answers `recovery_pending`, nothing becomes terminal,
+               and the job comes due again without an attempt cap while
+               the owed set is not empty ("Sibling paths that reuse the
+               chain").
+            3. End. Only when `cleanup_settled` lists every id in
+               `retired_sources`, one owned transaction ends the job and
+               removes `merge_processing_job` from the target row if it
+               still exists. If `cleanup_settled` lists every id in
+               `conversation_ids`, every source was retired while the
+               target held its content and the job's duty is done:
+               `finish` records `completed`. Otherwise it writes
+               `status='dead_letter'` and
+               `failure_code='merge_target_deleted'`, and the run calls
+               `record_fallback(component='other',
+               from_mode='conversation_merge', to_mode='manual_recovery',
+               reason='other', outcome='degraded')` and answers
+               `manual_recovery`, the terminal state upstream reaches
+               after five refused attempts, reached on the first.
+            Either way no held webhook and no `dispatch_merge_completed`
+            is sent, so no completion names a target that no longer
+            exists (the app's pending-merge watch refetches its list
+            instead, `conversation_provider.dart:2202-2236`). Nothing is
+            written at the target id; its tombstone stays and its delete
+            chain finishes as for any conversation. Every source not yet
+            tombstoned keeps its row, `merging` status, binding,
+            `chunks/` and `raw-live/` audio, as upstream's dead-letter
+            keeps them, for manual recovery. A source retired before the
+            delete is erased in full, with the target that held its
             content, as if the user had deleted the merged conversation
             after the merge completed.
-          - Deleted after the last source: when `target_deleted_at` is
-            set only after every source's tombstone committed, every
-            source was retired against a live target and the job's duty
-            is done. `finish` records `completed`, and
-            `dispatch_merge_completed` is skipped, so no completion names
-            a target that no longer exists (the app's pending-merge
-            watch refetches its list instead, `conversation_provider.dart:2202-2236`).
+          - Deleted after the last source: a delete that lands after
+            every source's tombstone committed is the same outcome with
+            nothing left to refuse. Tombstones alone do not end the job:
+            the drain finishes any tail still owed, and `completed` is
+            recorded only once `cleanup_settled` lists every source.
           - `finish` removes `merge_processing_job` from the target row
             in its own commit when the row exists.
           - A second merge that names this target as a source would
@@ -5358,6 +5444,38 @@ adapter and moto S3:
     - Deleted after the last source: the loop retires A, B and C, then
       the target is deleted before `finish`. The job records
       `completed`, and `dispatch_merge_completed` is not sent.
+    - Restart after a tombstone, before its tail: A's custody commit
+      returns (tombstone written, `retired_sources=[A]`), and an
+      injected stop ends the worker before A's step 2, so no purge,
+      retraction or row delete has run. The target is then deleted
+      (204, `target_deleted_at` written). The recovery run finds the
+      target deleted, writes `target_processing='target_deleted'` and
+      drains. A's custody transaction is a replay and does not raise
+      (spy). A's tail runs: `GET` on A answers 404, the S3 stub lists no
+      object or version under A's `chunks/` and `raw-live/` prefixes,
+      and A's photos, action items and memories are gone. Then
+      `cleanup_settled=[A]`. B's and C's custody transactions raise
+      `MergeTargetDeleted`, and the write log shows no tombstone and no
+      write for either; their rows, `merging` status, bindings and audio
+      are intact. The job ends `dead_letter` with
+      `merge_target_deleted`, one `manual_recovery` fallback record is
+      emitted, and no webhook or `dispatch_merge_completed` is sent.
+      Failing-tail variant: the S3 stub raises on A's audio purge. Each
+      run answers `recovery_pending`, the job stays sealed and not
+      terminal, and `cleanup_settled` stays empty. The clock is advanced
+      through seven recoveries: `begin_recovery` requeues every one,
+      never writes `dead_letter`, and logs
+      `merge_retired_source_tail_owed` from the fifth on; B and C are
+      untouched throughout. The fault is cleared, and the next run
+      drains A and ends as above.
+    - Restart after the last tombstone, before its tail: A and B are
+      retired and in `cleanup_settled`; C's custody commit returns, and
+      the worker stops (a) before C's step 2, or (b) after C's
+      `delete_conversation` returns and before C's `cleanup_settled`
+      commit. The target is then deleted. The recovery run drains C
+      only (spy: no tail call for A or B), C's row and audio are gone,
+      `cleanup_settled` lists A, B and C, and the job records
+      `completed` with no `dispatch_merge_completed`.
     - Normal sealed-merge control: no delete. Every source is retired,
       the job records `completed`, `merge_processing_job` is removed from
       the target in `finish`'s commit, and `dispatch_merge_completed` is
@@ -5369,7 +5487,15 @@ adapter and moto S3:
     transaction instead of writing the job document lets racing run (b)
     retire B after the delete, and a loop that checks the survivor only
     once before it starts (upstream's shape) retires B and C in the
-    partial-cleanup run; both fail.
+    partial-cleanup run; both fail. Four more for the restart cases: a
+    continuation that ends at `target_deleted` before the drain leaves
+    A's row and audio in the first restart case; a custody transaction
+    that checks `target_deleted_at` before it reads the tombstone refuses
+    A's replay with the same result; an end rule that reads tombstones
+    (every source tombstoned means `completed`) records `completed` with
+    C's row still present in run (a) of the second; and the five-attempt
+    cap applied while a tail is owed dead-letters the failing-tail
+    variant with A's audio still stored. All four fail.
   - All-discarded control: two completed discarded sources, run with and
     without `reprocess`, each stopped right after the seal and resumed. The
     target ends `completed` and still `discarded`, the job records
