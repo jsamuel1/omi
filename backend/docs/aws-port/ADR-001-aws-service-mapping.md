@@ -1546,13 +1546,19 @@ kwarg breaks the test.
   call count on an injected client. The fake client bypasses `Config`, so
   these cases build the client through `get_or_create_bedrock_llm` with no
   `client=`, with static dummy credentials in the environment, and read
-  `llm.client.meta.config`. Parametrized over
-  `get_llm('chat_agent', streaming=True)` (omitted),
-  `get_llm('conv_structure', request_timeout=CONVERSATION_STRUCTURE_TIMEOUT_SECONDS)`
-  (omitted retries), `get_flex_llm('memory_l2_flex', request_timeout=12)`,
-  `get_llm('translation', max_retries=0)` and
-  `get_llm('episode_composer', max_retries=1)`, it asserts
-  `config.retries == {'total_max_attempts': 2 | 1 | 1 | 1 | 2, 'mode': 'standard'}`,
+  `llm.client.meta.config`. It is parametrized over named cases, each with
+  its own expected total attempts:
+
+  | Case id | Call | `total_max_attempts` |
+  | --- | --- | --- |
+  | `chat_agent` | `get_llm('chat_agent', streaming=True)` (retries omitted) | 2 |
+  | `conv_structure` | `get_llm('conv_structure', request_timeout=CONVERSATION_STRUCTURE_TIMEOUT_SECONDS)` (retries omitted) | 2 |
+  | `memory_l2_flex` | `get_flex_llm('memory_l2_flex', request_timeout=12)` (passes 0) | 1 |
+  | `translation` | `get_llm('translation', max_retries=0)` | 1 |
+  | `episode_composer` | `get_llm('episode_composer', max_retries=1)` | 2 |
+
+  For each case it asserts
+  `config.retries == {'total_max_attempts': <expected>, 'mode': 'standard'}`,
   that `'max_attempts'` is absent from it, and that `config.read_timeout` is 120
   for an omitted timeout and equal to the passed value otherwise. Separate
   cases: `max_retries=-1`, `max_retries=True` and `request_timeout=0` raise
@@ -1915,7 +1921,8 @@ The route serves the object's own `ContentType`, not the row's.
 **Fetch route.** A new `GET /v2/files/{file_id}/thumbnail` in
 `routers/chat.py` takes `auth.get_current_user_uid`. It reads the row with
 `chat_db.get_chat_files(uid, [file_id])`, so another user's id finds no row.
-It returns 404 when there is no row, no `thumbnail_key`, a key outside
+It returns 404 when there is no row, a row with `cleanup_pending_at` (no chat
+lists it any more, see Deletion), no `thumbnail_key`, a key outside
 `{uid}/`, a key whose suffix is not in the format map, or no object.
 Otherwise it streams the object with its stored `ContentType`,
 `X-Content-Type-Options: nosniff`, `Cache-Control: private, max-age=86400`
@@ -1952,7 +1959,7 @@ changes. The header is attached only when the URL's origin equals
 an error it resolves the header once more (the token may have expired since
 the first build) and retries once, then shows the fallback tile.
 
-**Deletion.** Four facts about the base constrain the design:
+**Deletion.** Six facts about the base constrain the design:
 
 - A failed provider delete is logged and its row deleted anyway
   (`utils/other/chat_file.py:628-636`), which orphans the object.
@@ -1966,8 +1973,8 @@ the first build) and retries once, then shows the fallback tile.
   1714-1715.
 - Both messages routes delete messages before cleanup runs: `clear_chat`
   (`routers/chat.py:342-344`, `:1700-1702`) commits the deletes in batches of
-  450 (`database/chat.py:648-684`). Nothing written after that point can
-  keep the messages.
+  at most 200 (`database/chat.py:648-684`; the 450 default is capped at 651).
+  Nothing written after that point can keep the messages.
 - A file row belongs to the uid, not to a session. `FileChat`
   (`models/chat.py:381`) has no session field. A chat turn links its
   `file_ids` into the resolved session with an `ArrayUnion`
@@ -1978,81 +1985,167 @@ the first build) and retries once, then shows the fallback tile.
   link can land while a cleanup runs. Today `DELETE /v2/messages` therefore
   deletes a file that another chat still shows. `DELETE /v2/chat-sessions`
   deletes no files at all.
+- A chat turn writes in separate steps: the file link (`utils/chat_turn.py:348`),
+  the quota record (362-383), then the session's message link and the human
+  message itself (385-388), whose embedded `files` copy names the attached
+  rows. A clear that runs between the first and the last of these deletes the
+  messages it can see, and the turn then writes a message naming files the
+  clear has detached. The AI message (`chat_turn.py:463`) sets no `files`.
+- A kept session's `file_ids` is what the chat agent can read.
+  `search_files_tool` (`utils/retrieval/tools/file_tools.py:160-192`, a core
+  tool at `utils/retrieval/agentic.py:274`) searches every id the session
+  lists. A cleared history whose session still lists the ids is not an empty
+  chat.
 
-**Decision: the file row records who links it, and a claim is written before
-anything is destroyed.** `FileChat` gains four fields, written through
+**Decision: one operation fence per session, shared by links, attachment
+message writes and deletes, and a clear whose logical detach commits with its
+last message batch.**
+
+The session document `u/chat_sessions/{S}` gains two fields:
+
+| Field | Meaning |
+| --- | --- |
+| `file_epoch: int`, 0 when absent | Bumped by every delete claim on `S`. A turn keeps the epoch its link ran under, and its attachment message commits only under that same epoch |
+| `file_op`, absent when no delete is in flight | `{op_id, kind, epoch, file_ids, lease_until, destroyed_at}`. `op_id` names the worker that may write the operation's next step. `kind` is `clear_keep` (explicit `DELETE /v2/messages`), `clear_drop` (implicit `DELETE /v2/messages`, `DELETE /v1/messages`) or `delete` (`DELETE /v2/chat-sessions`). `epoch` is the claim's epoch. `file_ids` is the list the claim read. `destroyed_at` is written by the completion transaction of a `clear_keep` |
+
+The file row `u/files/{f}` gains four fields, written through
 `add_multi_files` (`database/chat.py:701`) by all four upload callers:
 
 | Field | Meaning |
 | --- | --- |
 | `session_refs: list[str]`, `[]` at upload | The sessions that linked this file. It is an index. A reference counts only when the session also exists and lists the file in its `file_ids`, checked inside the transaction that uses it. That check is the **live-reference** rule below |
-| `cleanup_claims: dict[str, datetime]`, `{}` by default | One entry per session whose delete is in flight, keyed by session id, valued by the claim time. It is the retry pointer written before the destructive step. Two chats that share the file and are deleted together each hold their own entry. It does not block links |
-| `cleanup_claimed_at`, absent when `cleanup_claims` is empty | The oldest entry's time. Every transaction that changes `cleanup_claims` rewrites it, so the retry owner selects stale claims with one range query |
-| `cleanup_pending_at`, absent by default | No live reference is left, and the row is waiting only for S3. It blocks links |
+| `cleanup_claims: dict[str, {epoch, at}]`, `{}` by default | One entry per session whose delete is in flight, keyed by session id, holding that claim's epoch and time. It is the retry pointer written before anything is destroyed. Two chats that share the file and are deleted together each hold their own entry |
+| `cleanup_claimed_at`, absent when `cleanup_claims` is empty | The oldest entry's time. Every transaction that changes `cleanup_claims` rewrites it, so the retry owner finds old claims with one range query |
+| `cleanup_pending_at`, absent by default | No live reference is left, and the row is waiting only for S3. It blocks links, and the thumbnail route answers 404 for it |
 
-The claim also stamps the session itself: `u/chat_sessions/{S}.cleanup_claimed_at`.
-A link into a session whose stamp is younger than
-`CHAT_FILE_CLAIM_STALE_SECONDS` is refused, so no file can join `S` after
-its rows were listed. An older stamp is left by a process that died, and it
-is ignored. The next claim overwrites it.
+After upload, every write to these fields, every link, every attachment
+message write and every destroy batch runs in one `@firestore.transactional`
+function that reads `S` and the file rows it decides on. Concurrent writers
+therefore conflict on `S` or on a shared row, and one retries, under
+Firestore's optimistic transactions or the adapter's `SERIALIZABLE`
+transactions (see "Document store"). No step decides from a snapshot taken
+outside its own transaction.
 
-After upload, every write to these fields, and every link, runs in one
-`@firestore.transactional` function that reads the file rows and sessions
-it decides on. Concurrent writers therefore conflict on a shared document
-and one retries, under Firestore's optimistic transactions or the adapter's
-`SERIALIZABLE` transactions (see "Document store"). No step decides from a
-snapshot taken outside its own transaction.
+**Fence and lease.** A step of operation `op` is a *fenced write*: its
+transaction commits only when `S.file_op.op_id == op`, and otherwise raises
+`StaleChatOperation` and writes nothing. Every fenced write also sets
+`lease_until = now + CHAT_FILE_OP_LEASE_SECONDS` (60 s; one batch of 200
+message deletes takes well under a second). The lease grants nothing by
+itself. It only says when another process may take the operation over, and a
+takeover writes a new `op_id`, so every later write of the old worker fails
+the fence. A worker that stalls past its lease therefore loses its remaining
+steps; it never commits over its successor. Once `S` is gone the fence has
+nothing to read, and every step left (settle, delete objects) is idempotent:
+session ids are uuid4, so a deleted session never returns and never gains a
+reference.
 
-**Link.** `chat_db.link_files_to_chat_session(uid, session_id, file_ids) -> list[str]`
+**Link.** `chat_db.link_files_to_chat_session(uid, session_id, file_ids) -> LinkResult(linked, epoch)`
 replaces `add_files_to_chat_session`, and both callers move to it
 (`chat_turn.py:348`, and `media.py:411`, which is cut with `messaging` but
 calls the same function). It runs one transaction. It reads the session and
-returns `[]` when the session is gone, which keeps the `NotFound` tolerance of
-`_update_chat_session_if_exists` (914-934), or when its `cleanup_claimed_at`
-is fresh. It then reads each row. A row
-that is missing, has `cleanup_pending_at`, or has no `session_refs` field is
-not linked. Every other row gets `session_id` added to `session_refs`, and its
-id is added to the session's `file_ids` in the same commit. The function
-returns the ids it linked. `run_chat_turn` sets
-`message.files_id = [i for i in new_file_ids if i in linked]`, reads
-`message.files` for those ids, and calls `chat_session.add_file_ids(linked)`.
+returns `linked=[]` when the session is gone, which keeps the `NotFound`
+tolerance of `_update_chat_session_if_exists` (914-934). When `S.file_op`
+exists it links nothing: if the lease has expired it first calls
+`recover_chat_session_op(uid, S)` (below) and runs the transaction once more,
+and if an operation is still there it returns `linked=[]`. It then reads each
+row. A row that is missing, has `cleanup_pending_at`, or has no
+`session_refs` field is not linked. Every other row gets `session_id` added
+to `session_refs`, and its id is added to the session's `file_ids` in the
+same commit. The function returns the ids it linked and `S.file_epoch`.
+`run_chat_turn` sets `message.files_id = [i for i in new_file_ids if i in linked]`,
+reads `message.files` for those ids, and calls `chat_session.add_file_ids(linked)`.
 A file it could not link is answered as a missing row is today: the turn
 continues without it. No row without `session_refs` exists in the new store,
 so that rule only keeps a malformed row out of any session.
 
-**Delete order.** Every entry uses the same five steps.
-`FileChatTool(uid, S)` raises `ValueError` when `S` does not exist, as today,
-and the route then skips steps 1, 3 and 4.
+**Attachment message write.** When `message.files_id` is not empty,
+`run_chat_turn` replaces `add_message_to_chat_session` plus `_persist_message`
+(385-388) with `chat_db.add_turn_message(uid, session_id, message, epoch)`.
+It runs one transaction. It reads `S` and raises `StaleChatEpoch` when `S` is
+gone, `S.file_epoch != epoch`, or `S.file_op` exists. Otherwise it creates
+the message document, prepared by the same `prepare_for_write` path as
+`add_message`, and adds its id to `S.message_ids` in the same commit. The
+mentor side effect of `add_message` runs after the commit, as today. On
+`StaleChatEpoch` the turn writes no message and starts no agent. It returns
+the quota-accounting failure shape (`chat_turn.py:376-380`): when typed
+failures are on, `error: {"error":"server_error","message":"chat_cleared"}`,
+then a `done:` frame whose reply says the chat was cleared before the
+message was saved and asks the user to send it again. The quota record
+written at admission stands; this port adds no refund path.
+
+The link, the attachment message write and the claim all read and write `S`,
+so they serialize. A message that commits before the claim is in the chat
+when the destroy step runs, and that step deletes it. A claim that commits
+first bumps the epoch, and the message write is refused, even if the whole
+delete has finished by then. A turn with no new attachment keeps today's two
+plain writes: its message names no file, so no clear can leave it pointing at
+a deleted object. That message can still land in a chat being cleared, as
+today.
+
+**Delete order.** Every entry uses the same steps. When the route's target
+has no session, it runs today's `clear_chat` with no claim, because there is
+no session to list files from. `FileChatTool(uid, S)` raises `ValueError`
+when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
 
 0. **Retry.** `FileChatTool.retry_pending_cleanup(uid)`, best effort (below).
 1. **Claim**, before anything is destroyed. One transaction reads `S` and
-   each row it lists, sets `cleanup_claims[S] = now` on every listed row, and
-   sets `S.cleanup_claimed_at = now`. A retried request for the same `S`
-   overwrites its own entries. The claim returns the listed ids. If the
+   each row it lists. If `S.file_op` exists with a live lease, a second
+   delete of the same chat is in flight: the route answers 409
+   `chat_delete_in_progress` and writes nothing. Both app callers already
+   treat any non-200 as a failed delete (`messages.dart:115-130`,
+   `chat_history_state.dart:110-111`). If the lease has expired, the route
+   calls `recover_chat_session_op(uid, S)` and claims in a new transaction.
+   The claim mints a new `op_id` (uuid4), sets `S.file_epoch += 1`, writes
+   `S.file_op = {op_id, kind, epoch: S.file_epoch, file_ids: S.file_ids, lease_until}`,
+   and sets `cleanup_claims[S] = {epoch, at: now}` on every listed row. If the
    transaction fails after the SDK's retries, the route answers 500 and
    nothing has been deleted: no message, session, row or object.
-2. **Destroy.** The route's existing step: `clear_chat`, plus
-   `delete_chat_session` on the implicit branch, or
-   `delete_chat_session(cascade_messages=True)`. If it fails, the route
-   calls `release(S)` (one transaction that removes `cleanup_claims[S]` from
-   the listed rows and `cleanup_claimed_at` from `S`, best effort) and answers 500, as today. Messages may
-   be partly gone, because the batches commit one by one. Every row, object,
-   session link and reference is still there.
-3. **Commit.** One transaction per batch of listed rows. It removes `S` from
-   each row's `session_refs`, then reads the session document of every
-   remaining entry and evaluates the **live references**: entries whose
-   session exists and still lists the file. A stale
-   entry, whose session is gone or no longer lists the file, is removed in
-   the same write. A row with no live reference gets `cleanup_pending_at=now`.
-   A row that still has one is left for those sessions. In both cases
-   `cleanup_claims[S]` is removed. Another session's entry is left for its
-   own delete. On the explicit `DELETE /v2/messages` branch, which keeps
-   `S`, the same commit removes the listed ids from `S.file_ids`, so the
-   emptied chat no longer counts as a reference, and removes
-   `S.cleanup_claimed_at`, so the chat accepts attachments again. If the commit fails, the
-   route logs it, calls `record_fallback(component='other', from_mode='chat_file_commit', to_mode='retry_owner', reason='other', outcome='degraded')`
-   and still answers success, because the messages are gone. The claim stays,
-   and the retry owner resolves it.
+2. **Destroy, fenced.** `clear_chat` and `delete_chat_session(cascade_messages=True)`
+   take the `op_id`, and each batch runs as a fenced transaction: it queries
+   at most 200 of the session's messages, checks the fence, deletes them
+   with today's `invalidate_sessions` and `chat_context_generation` writes,
+   and extends the lease. The batch that finds fewer than 200 messages,
+   none included, is the **completion transaction**, and it also ends the
+   chat's view of its files in the same commit:
+   - `clear_keep` removes `file_op.file_ids` from `S.file_ids` (the logical
+     detach) and sets `file_op.destroyed_at`;
+   - `clear_drop` and `delete` delete `S` itself. The implicit branch's
+     separate `delete_chat_session` call (`routers/chat.py:356-357`,
+     `:1714-1715`) goes, because the completion transaction deletes the
+     session.
+
+   No link can add a file to `S` while `file_op` exists, so the detached list
+   is everything `S` lists. The route answers success only after the
+   completion transaction commits. From that commit on, `S` lists no cleared
+   file, so `search_files_tool` cannot reach one, and the marker any process
+   needs to finish the delete is durable in the same write. If a batch fails
+   before completion, the route calls `release(S, op_id)` and answers 500, as
+   today: a fenced transaction removes `S.file_op`, then each listed row's
+   `cleanup_claims[S]` is removed when its epoch is the operation's. `release`
+   reads `S` first. When `S` is gone or `destroyed_at` is set, the completion
+   transaction did commit (a commit whose answer was lost), so `release`
+   settles instead (step 3) and the route answers success. Messages
+   may be partly gone, because the batches commit one by one, but every
+   row, object, link and reference is still there, and `S` still lists its
+   files.
+3. **Settle.** One transaction per batch of listed rows. It requires `S` to
+   be gone, or `S.file_op.op_id == op_id` with `destroyed_at` set. It removes
+   `S` from each row's `session_refs`, then reads the session document of
+   every remaining entry and evaluates the **live references**: entries whose
+   session exists and still lists the file. A stale entry, whose session is
+   gone or no longer lists the file, is removed in the same write. A row with
+   no live reference gets `cleanup_pending_at=now`. A row that still has one
+   is left for those sessions. In both cases `cleanup_claims[S]` is removed
+   when its epoch is the operation's. Another session's entry is left for its
+   own delete. After the last batch, a `clear_keep` runs one fenced
+   transaction that removes `S.file_op`, so the chat accepts attachments
+   again. If settling fails, the route logs it, calls
+   `record_fallback(component='other', from_mode='chat_file_settle', to_mode='retry_owner', reason='other', outcome='degraded')`
+   and still answers success. The clear is complete and durable: the
+   messages are gone, `S` lists none of the files, and `destroyed_at` (or the
+   missing session) tells the retry owner what is left. Until then a
+   `clear_keep` chat refuses new attachments, and the first link after the
+   lease expires recovers the operation and goes ahead.
 4. **Delete objects and rows.** This step works only on rows that step 3 made
    pending. It sends one S3 `DeleteObjects` call per 1,000 keys, each naming
    the attachment key, `video.strip_file_id` and `thumbnail_key`, all under
@@ -2067,23 +2160,39 @@ and the route then skips steps 1, 3 and 4.
 A row reaches S3 deletion only after a transaction has seen that no session
 links it, and from that commit on no link can add one. A file shared with
 another chat therefore stays with that chat. A link into another chat that
-races the delete either lands before the commit, which then sees the live
+races the delete either lands before the settle, which then sees the live
 reference and keeps the file, or is refused after it. A link into `S`
 itself either lands before the claim, which then lists the file, or is
-refused by the session stamp.
+refused by `S.file_op`. A message naming a file either commits before the
+claim and is destroyed with the chat, or is refused by the epoch.
+
+**Recovery.** `recover_chat_session_op(uid, S)` takes over an operation whose
+worker stopped renewing its lease. One transaction reads `S`. It does nothing
+when there is no `file_op` or its lease is live, so a running worker keeps
+its authority however old its claim is. Otherwise it writes a fresh `op_id`
+and lease (the takeover), which fences the old worker out, and goes on under
+the new id:
+
+- no `destroyed_at`: the destroy step never completed, because a completed
+  `clear_drop` or `delete` has no `S` left to read. Recovery runs `release`,
+  and the files stay attached to `S`;
+- `destroyed_at` set: a `clear_keep` whose messages and logical detach have
+  committed. Recovery runs steps 3 and 4 for `file_op.file_ids`.
 
 **Retry owner.** `FileChatTool.retry_pending_cleanup(uid, limit=100)`
 handles two kinds of row for the uid:
 
 - rows with `cleanup_pending_at`, which go through step 4;
 - rows whose `cleanup_claimed_at` is older than
-  `CHAT_FILE_CLAIM_STALE_SECONDS` (600 s, far longer than one delete
-  request). A process that died between steps 1 and 3 leaves these. One
-  transaction per stale entry reads the row and the entry's session `S`. If
-  `S` is still a live reference, the destroy step did not finish, or the
-  explicit branch's commit did not run, so the claim is removed and the file
-  stays attached to `S`. Otherwise the row gets step 3's commit for `S`, and step 4
-  if that made it pending.
+  `CHAT_FILE_CLAIM_STALE_SECONDS` (600 s). The age only selects candidates;
+  it decides nothing. For each entry `(S, epoch)` it reads `S`. When `S` is
+  gone, the destroy completed, and the row gets step 3 for `S`, then step 4
+  if that made it pending. When `S.file_op.epoch == epoch`, it calls
+  `recover_chat_session_op(uid, S)`, which decides by the lease. When `S`
+  has no operation, or one with another epoch, the entry belongs to a
+  released operation whose row cleanup failed, and the entry alone is
+  removed. A completed `clear_keep` cannot leave such an entry, because its
+  operation is removed only after every listed row is settled.
 
 It never selects a row that no claim reached, so another session's
 attachments are never touched. Every entry calls it first, best effort: an
@@ -2097,18 +2206,34 @@ Entry points:
 
 | Entry | Order after the port |
 | --- | --- |
-| `DELETE /v2/messages`, implicit session (`routers/chat.py:322`) | resolve target → retry → claim → `clear_chat` → `delete_chat_session` → commit → delete objects and rows |
-| `DELETE /v2/messages`, explicit `chat_session_id` | resolve target → retry → claim → `clear_chat` → commit, also removing the ids from `S.file_ids` → delete objects and rows. `S` is kept |
+| `DELETE /v2/messages`, implicit session (`routers/chat.py:322`) | resolve target → retry → claim (`clear_drop`) → fenced `clear_chat`, whose completion transaction deletes `S` → settle → delete objects and rows |
+| `DELETE /v2/messages`, explicit `chat_session_id` | resolve target → retry → claim (`clear_keep`) → fenced `clear_chat`, whose completion transaction removes the ids from `S.file_ids` and sets `destroyed_at` → settle → remove `S.file_op` → delete objects and rows. `S` is kept. A settle failure still answers success, because the completion transaction already removed the files from the chat |
 | `DELETE /v1/messages` (`routers/chat.py:1683`) | as the implicit `DELETE /v2/messages`. It is mounted with the retained `chat` module, so it gets the same claim |
-| `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim → `delete_chat_session(cascade_messages=True)` → commit → delete objects and rows. It deletes no files today. The claim runs while `S` still lists its `file_ids` |
+| `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim (`delete`) → fenced `delete_chat_session(cascade_messages=True)`, whose completion transaction deletes `S` → settle → delete objects and rows. It deletes no files today. The claim runs while `S` still lists its `file_ids` |
+| A second delete of a chat whose delete is in flight | 409 `chat_delete_in_progress` while the first lease is live; after it expires, recovery, then a new claim |
 | Account deletion | the `{uid}/` prefix purge |
 
 **Rejected: keep the base order, with file cleanup after `clear_chat`.** A
 claim failure would answer 500 after the messages were already gone.
+**Rejected: detach the files in a step after the clear.** If that step
+failed, the clear would answer success while `S` still listed the files and
+`search_files_tool` could read them, and a later retry could not tell that
+clear from one that never finished. Committing the detach and the marker with
+the last message batch leaves no such state.
+**Rejected: fence only the link.** A turn that linked before the claim would
+still write its message after the clear, naming a file the clear was about
+to delete.
+**Rejected: write a stale turn's message without its attachment.** The
+message would appear in a chat the user had just cleared, referring to an
+attachment it no longer has. Refusing it tells the user what happened.
+**Rejected: let a second delete overwrite the first claim, and treat an old
+claim as abandoned.** The first worker's `release` would then clear the
+second's claim, and a slow but live worker would be overtaken while still
+deleting. The lease decides takeover, and the fence makes the takeover stick.
 **Rejected: block every link to a claimed row.** It adds nothing: the
-commit decides on live references, so a file linked to another chat during
-the delete is kept. Blocking would only drop an attachment from a turn in
-another chat that could safely keep it. Links are refused only into the
+settle step decides on live references, so a file linked to another chat
+during the delete is kept. Blocking would only drop an attachment from a turn
+in another chat that could safely keep it. Links are refused only into the
 session being deleted, and to a row once it is pending.
 **Rejected: keep the session when cleanup partially fails.** The user asked to
 delete the chat. A kept session stays in `GET /v2/chat-sessions` and the
@@ -2117,7 +2242,7 @@ does not handle. **Rejected: a separate cleanup queue table.** The rows
 already hold the keys and the owner, so a second record would duplicate them
 and need its own consistency rule. **Rejected: find references by querying
 `chat_sessions` for `file_ids array_contains`.** A query inside the claim
-and commit transactions would have to lock every session of the uid. With
+and settle transactions would have to lock every session of the uid. With
 `session_refs` the transactions read a few documents by id.
 
 **Rejected: a fresh presigned URL on every projection.** The URL is persisted
@@ -2148,46 +2273,91 @@ the URL's own expiry is later.
   `DELETE /v2/chat-sessions/{id}` runs cleanup.
 - Every delete entry is one parameter of the tests below: implicit
   `DELETE /v2/messages`, explicit `DELETE /v2/messages?chat_session_id=S`,
-  `DELETE /v1/messages` and `DELETE /v2/chat-sessions/{S}`.
+  `DELETE /v1/messages` and `DELETE /v2/chat-sessions/{S}`. Each test that
+  races two writers holds one of them at a latch in the test's transaction
+  wrapper, between its reads and its commit, and releases it at a named point
+  of the other. Every such test ends with the same two checks over real
+  results, not session fields: every message `GET /v2/messages` returns for
+  any surviving session names only rows that exist without
+  `cleanup_pending_at`, and no key in any recorded `DeleteObjects` call
+  belongs to a row that a surviving message names or a live session lists.
 - Failed claim, per entry: the claim transaction raises `Aborted` after its
-  retries. The route answers 500. Spies on `clear_chat` and
-  `delete_chat_session` were never called. Messages, session, rows (with no
-  `cleanup_claims` entry) and objects all remain.
-- Failed destroy, per entry: `clear_chat` returns an error, or
-  `delete_chat_session` raises. The route answers 500. `cleanup_claims[S]`
-  and `S.cleanup_claimed_at` are gone, the rows still sit in `S.file_ids` and carry `S` in
-  `session_refs`, and no `DeleteObjects` call was made.
+  retries. The route answers 500. Spies on the destroy batches were never
+  called. Messages, session, rows (with no `cleanup_claims` entry), objects,
+  `file_epoch` and the absence of `file_op` all remain.
+- Failed destroy, per entry: the second destroy batch raises. The route
+  answers 500. `S.file_op` and `cleanup_claims[S]` are gone, the rows still
+  sit in `S.file_ids` and carry `S` in `session_refs`, `search_files_tool`
+  run in `S` (explicit entry) still finds `f`, and no `DeleteObjects` call
+  was made. A variant makes the completion transaction raise after it
+  committed: `release` finds the completed state, settles, and the route
+  answers success.
+- Explicit clear racing a send, with a file `f` the turn attaches to `S`:
+  1. The turn's link commits, then the turn is held before
+     `add_turn_message`. The clear runs to the end: claim, destroy, settle,
+     delete objects. The turn resumes and `add_turn_message` raises
+     `StaleChatEpoch`. The stream carries the `chat_cleared` shape, no agent
+     call was made, `u/messages` holds no document naming `f`, and
+     `GET /v2/messages?chat_session_id=S` returns only the initial message.
+     `DeleteObjects` named `f`'s keys exactly once.
+  2. Same, but the turn resumes while the clear is held after its claim. The
+     message write is refused the same way, and the clear then finishes.
+  3. The message write commits before the claim. The clear's destroy deletes
+     that message, `f` is deleted, and no surviving message names `f`.
+  4. The turn's link is held while the clear claims. The link then returns
+     `linked=[]`, the turn's `message.files_id` is empty, the message names
+     no file, and `f`'s row is untouched with `session_refs == []`.
+  The same four cases run for the implicit entry and
+  `DELETE /v2/chat-sessions`, where `S` is gone at the end and the refused
+  message is not written as an orphan either.
+- Same-session delete racing delete, per entry pair:
+  1. A second delete of `S` arrives while the first's lease is live. It
+     answers 409 and writes nothing: the first's `op_id`, epoch and row
+     claims are unchanged, and the first then completes normally.
+  2. The first worker is held inside its destroy step and the clock moves
+     past `CHAT_FILE_OP_LEASE_SECONDS`. A second delete recovers (release,
+     because nothing completed), claims with a new epoch and completes. The
+     first worker resumes: its next destroy batch, its `release` and its
+     settle each raise `StaleChatOperation` and write nothing, so the second's
+     row claims are never removed, and each object was named in exactly one
+     `DeleteObjects` call.
+  3. The first worker is held with a claim older than
+     `CHAT_FILE_CLAIM_STALE_SECONDS`, but renewing its lease between
+     batches. `retry_pending_cleanup` selects its rows, `recover_chat_session_op`
+     finds the lease live and does nothing, and the first worker completes.
 - Shared file, per entry: two turns link file `f`, one into `S` and one into
   `T`. Deleting `S` leaves `f`'s row and objects, with
   `session_refs == ['T']`, no claim and no pending marker, and an answer in
   `T` still reads `f`. The explicit entry also leaves `S` without `f` in its
   `file_ids`. Deleting `T` afterwards deletes `f`'s objects and row.
-- Link racing cleanup, per entry, with a latch in the test's transaction
-  wrapper that holds one transaction between its reads and its commit:
-  1. The link into `T` commits between the claim and the commit. The commit
+- Link racing cleanup in another chat, per entry:
+  1. The link into `T` commits between the claim and the settle. The settle
      sees `T` as a live reference, `f` survives with `session_refs == ['T']`,
      and no `DeleteObjects` names `f`'s keys.
-  2. The link runs after the commit made `f` pending. It returns without
+  2. The link runs after the settle made `f` pending. It returns without
      `f`, the turn's `message.files` and `T.file_ids` lack `f`, and `f` is
      deleted.
-  3. The link and the commit both read `f` before either commits. One of
-     them conflicts and retries. Whichever order results, the test asserts
-     the invariant over every recorded S3 call: no key was deleted for a row
-     a live session listed at the time of the call.
-  4. A turn in `S` itself attaches a new file `h` while `S` is deleted. If
-     its link commits before the claim, `h` is in the claim's list and is
-     deleted with `S`. If the claim commits first, the link returns `[]`,
-     `h` is not in `S.file_ids`, and `h`'s row is untouched with
-     `session_refs == []`. A session stamp older than
-     `CHAT_FILE_CLAIM_STALE_SECONDS` does not refuse a link.
-- Commit failure, per entry: the commit transaction raises after the destroy
-  step. The route answers success and `record_fallback` fires. With the
-  clock advanced past `CHAT_FILE_CLAIM_STALE_SECONDS`, the next
-  `retry_pending_cleanup` deletes `f` on the three cascade entries, where
-  `S` is gone. On the explicit entry it removes the claim and leaves `f` in
-  `S`, because `S` still lists it.
+  3. The link and the settle both read `f` before either commits. One of
+     them conflicts and retries, and the two end checks hold whichever order
+     results.
+- Failure between the clear and settling, explicit entry, with `f` only in
+  `S` and `g` in both `S` and `T`: the completion transaction commits, then
+  the settle raises. The route answers success and `record_fallback` fires.
+  At once, `search_files_tool` run in `S` answers that the chat has no files
+  and reads neither `f` nor `g`, `GET /v2/messages?chat_session_id=S`
+  returns only the initial message, and a link into `S` returns
+  `linked=[]`. The test then simulates a restart: a fresh process with
+  empty caches, the clock past both the lease and
+  `CHAT_FILE_CLAIM_STALE_SECONDS`. The next `retry_pending_cleanup` recovers
+  the operation and settles it: `f`'s objects and row are deleted, `g`'s
+  are kept with `session_refs == ['T']`, `search_files_tool` in `T` still
+  reads `g`, `S.file_op` is gone, and a new link into `S` succeeds.
+- Failure between destroy and settling, cascade entries: the settle raises
+  after `S` is gone. The route answers success. The next
+  `retry_pending_cleanup`, with the clock past `CHAT_FILE_CLAIM_STALE_SECONDS`,
+  settles the rows and deletes `f` but keeps a file another live chat lists.
 - Concurrent deletes of `S` and `T` sharing `f`: both claims coexist in
-  `cleanup_claims`. Whichever commit runs second makes `f` pending, and the
+  `cleanup_claims`. Whichever settle runs second makes `f` pending, and the
   row is deleted once.
 - Partial failure and retry, per cascade entry: session `S` holds files `f1`
   and `f2`, and the same uid has file `g` in session `T`. A stubbed S3 client
@@ -2199,7 +2369,7 @@ the URL's own expiry is later.
   cleanup.
 - A row whose key is outside `{uid}/` stays pending and sends no
   `DeleteObjects` entry for that key. A row with `cleanup_pending_at` set
-  refuses a new link.
+  refuses a new link, and its thumbnail route answers 404.
 - Against the deployed bucket, an anonymous GET of the object's S3 URL returns
   403 and the stable route returns 401.
 - Flutter widget test (`test/pages/chat/`): an API-origin URL gets the
