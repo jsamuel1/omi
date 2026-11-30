@@ -3625,14 +3625,26 @@ cancel is possible only before the wipe is claimed). A retained-capture retracti
 (`retract_sync_bridge_source`, `retain_capture=True`) purges no audio and
 records no row.
 
-The seam is `utils/other/s3_storage.py::record_erased_prefix(bucket, prefix, reason, *, uid, conversation_id=None)`,
-one `create` (an existing row is kept) that also writes `uid`,
-`conversation_id` and the sweep fields below. A row that names a
-`conversation_id` is a write at that conversation for the adapter's
-conversation write fence ("Merge rollback", "a conversation write fence in
-the adapter", item 2), so a purge of a pending merge target's prefixes is
-refused before the row commits and therefore before anything is listed or
-deleted, unless the merge job's own recovery runs it. `delete_conversation_audio_files`
+The seam is `utils/other/s3_storage.py::record_erased_prefix(bucket, prefix, reason, *, uid, conversation_id=None)`.
+It makes one commit with two `create`s (an existing pair is kept): the
+ledger row, which also holds `uid` and `conversation_id`, and its sweep
+state document `s3_erased_prefix_sweep/{same id}` ("Ledger sweep" below),
+also top level, which only `record_erased_prefix` creates and only the
+sweep's `sweep_progress` updates (the same static test covers it).
+A ledger row is the erasure's scope, and it is immutable: the adapter
+refuses any `set`, `update`, `delete` or transform of an
+`s3_erased_prefixes` document, for every caller and every authority, with
+`ImmutableLedgerRow`, so only its `create` is ever written, and a static
+test fails on any module other than `record_erased_prefix` that names the
+collection. A ledger `create` that names a `conversation_id` is a write at
+that conversation for the adapter's conversation write fence ("Merge
+rollback", "a conversation write fence in the adapter", item 2), so a purge
+of a pending merge target's prefixes is refused before the row commits and
+therefore before anything is listed or deleted, unless the merge job's own
+recovery runs it. The sweep state document names no conversation and holds
+no scope, so the fence never checks it, and a fence that is `pending` or
+`rolled_back` cannot stop the sweep from saving progress on a row that
+was recorded before it. `delete_conversation_audio_files`
 (`storage.py:1245`) calls it for each prefix before that prefix's first
 listing, which covers the cascade survivor (step 6), every donor and merge
 source (the donor branch) and the merge rollback's audio purge, and
@@ -3688,20 +3700,31 @@ it is the only recovery that does not depend on a notification, so no one
 row may hold it up. Each row therefore carries its own schedule and its own
 retry state, and there is no shared cursor for a failing row to sit on:
 
-- Per-row fields, written by `record_erased_prefix` when it creates the row
-  and by the sweep afterwards: `sweep_due_at` (the row's next visit; set to
-  `recorded_at` on create), `sweep_attempts` (consecutive failed visits),
-  `last_swept_at`, `last_error` and `list_token`
-  (`{key_marker, version_id_marker}` for a listing cut short). The adapter
-  serves the query below from an expression index on `sweep_due_at`,
-  declared beside the other indexes.
-- On each reconciler tick (60 s) the sweep reads the due rows,
-  `sweep_due_at <= now` ordered by `sweep_due_at`, at most 20, and visits
-  them in that order with a budget of 20 ListObjectVersions pages for the
-  tick and at most 4 pages for one row. For a row, it resumes from
-  `list_token` if one is saved, pages ListObjectVersions over the prefix,
-  and deletes every version through the adapter's per-key lock, exactly as
-  the purge's own listing does. Each visit ends in one write to that row:
+- Per-row schedule, kept apart from the ledger row in
+  `s3_erased_prefix_sweep/{ledger id}`, which `record_erased_prefix`
+  creates in the ledger row's own commit and only the sweep updates:
+  `sweep_due_at` (the row's next visit; set to `recorded_at` on create),
+  `sweep_attempts` (consecutive failed visits), `last_swept_at`,
+  `last_error` and `list_token` (`{key_marker, version_id_marker}` for a
+  listing cut short). It has no `bucket`, `prefix`, `uid` or
+  `conversation_id`, and the sweep's one write is
+  `sweep_progress(ledger_id, fields)`, an `update` of that document whose
+  allowed fields are exactly those five; any other field raises before
+  the commit. So a sweep write can save its place, its backoff and its
+  next due time, and it cannot change what is erased. The adapter serves
+  the query below from an expression index on `sweep_due_at`, declared
+  beside the other indexes.
+- On each reconciler tick (60 s) the sweep reads the due state documents,
+  `sweep_due_at <= now` ordered by `sweep_due_at`, at most 20, reads their
+  ledger rows in one BatchGet keyed by id, and visits them in that order
+  with a budget of 20 ListObjectVersions pages for the tick and at most 4
+  pages for one row. For a row, it takes `bucket` and `prefix` from the
+  ledger row, never from the state document, resumes from `list_token` if
+  one is saved, pages ListObjectVersions with that `Prefix`, and deletes
+  through the adapter's per-key lock, exactly as the purge's own listing
+  does, each listed version whose key starts with the ledger prefix, so a
+  corrupt `list_token` can skip ahead but never reach outside it. Each
+  visit ends in one `sweep_progress` write to that row's state document:
   - The listing finished: `sweep_due_at = now + 7 days`,
     `sweep_attempts = 0`, `last_swept_at = now`, and `list_token` and
     `last_error` are cleared.
@@ -3742,7 +3765,7 @@ whose `{uid}/` rows are kept. ListObjectVersions is strongly consistent, so
 a completed version is in the next listing. The sweep needs no lifecycle
 rule; none of the retention rules in "Hosting" expire `chunks/` or
 `raw-live/`, and none is needed for erasure. Cost: about `row_count / 7`
-list requests a day plus one per extra page and one row write per visit; at
+list requests a day plus one per extra page and one state-document write per visit; at
 10 000 rows that is roughly 1 430 requests and writes a day.
 
 The sweep's deletes and the reaper's go through the same lock, so they
@@ -3775,6 +3798,14 @@ Rejected alternatives:
   notification was lost, waits for as long as the fault lasts. Skipping the
   failed row to free the cursor drops its obligation until the next cycle
   with nothing recording that it is owed.
+- Keeping the schedule on the ledger row and exempting sweep updates from
+  the conversation write fence. The fence would then have to tell a
+  progress write from a scope write by inspecting field masks on a row
+  that names the conversation, and a merge-target rollback's rows are
+  written before its fence turns `rolled_back`, so any gap in that
+  inspection either traps the sweep behind the fence or lets an update
+  re-point an erasure. A separate state document with no scope, and a
+  ledger row the adapter never lets anyone update, need no such test.
 - A daily S3 Inventory report joined against the ledger. It needs a report
   bucket and a second reader, and it lists every object in every bucket to
   find the rare one under an erased prefix, where the rotation lists only
@@ -3822,8 +3853,30 @@ throughout, and the failing-row log line names it once `sweep_attempts`
 reaches 5. A sweep with one shared cursor that resumes a failed row first
 fails this case, and one that skips a failed row without recording it
 leaves A's object behind once the fault clears. A sweep that filters rows
-by `recorded_at` fails (f). The merge rollback case is under "Cascade
-conversation delete".
+by `recorded_at` fails (f). (j) Fenced rows keep their schedule: a real
+merge rollback (the "Copy before row" run under "Cascade conversation
+delete") records the target's `chunks/` and `raw-live/` rows under
+`recovery` authority, and `finish_recovery` then sets the target's fence
+to `rolled_back`. The stub gives the target's `chunks/` prefix enough held
+versions for 9 pages, and row C, a healthy row in another bucket recorded
+400 days ago with a dropped event, is due after both rollback rows. With
+the fence `rolled_back`, the first visit to the long rollback row saves
+`list_token` after 4 pages, the second resumes from it, and the third
+finishes and sets it due in 7 days; a stub `ServiceUnavailable` on the
+other rollback row's listing saves its backoff; every one of these
+`sweep_progress` writes commits, and C is visited and its object deleted
+on the first tick. Mutation controls: the same run with the schedule kept
+on the ledger row raises `ConversationWriteFenced` on the first save, the
+rollback rows stay due at their old time and keep re-listing page one,
+and the case fails. Scope is immutable: a `sweep_progress` call that also
+names `prefix`, `bucket` or `conversation_id` raises before its commit;
+an `update`, `set(merge=True)` or `delete` of a ledger row, made with
+no authority, with `recovery` authority and with `account_wipe`
+authority, each raises `ImmutableLedgerRow`; a state document whose
+`list_token.key_marker` is set past the prefix ends the listing and
+deletes nothing outside the prefix, and a live object beside it
+survives. The merge rollback case is under "Cascade conversation
+delete".
 
 #### Owner write fence and owner purge
 
@@ -4119,11 +4172,12 @@ as erasing whatever S3 later completes under an erased prefix, keeps a
 recovery without an end date: the ledger sweep visits every row whatever
 its age ("S3 writes whose outcome is unknown").
 
-Three more rules came out of review of those mechanisms:
+Five more rules came out of review of those mechanisms:
 
 - Authority is checked at the first durable effect, not the last. An
   erasure's first commit that names its conversation (the
-  `u/deleted_conversations` tombstone, or an `s3_erased_prefixes` row) is a
+  `u/deleted_conversations` tombstone, or an `s3_erased_prefixes` row's
+  `create`) is a
   fenced commit, and every S3 delete and memory or action-item retraction
   comes after it. A check at the final row delete would refuse after the
   irreversible work was done ("a conversation write fence in the adapter",
@@ -4138,6 +4192,23 @@ Three more rules came out of review of those mechanisms:
   state and takes due work in due order, so one obligation that keeps
   failing is retried without holding up the rest ("Ledger sweep: no age
   cutoff, no head of line").
+- A fence on new destructive intent does not fence the bookkeeping of
+  intent already recorded. An erasure's scope is written once and never
+  changed, and the progress of the recovery that carries it out lives
+  where no fence applies and no scope can be written: the ledger row is
+  create-only and the sweep saves its place in a separate state document
+  ("Erased-prefix ledger", "Ledger sweep"). A fence that turns
+  `rolled_back` after its rollback recorded prefixes therefore stops any
+  new erasure intent for that conversation and never stops the sweep of
+  the old one.
+- Settling one copy's processing is not authority to retire another copy.
+  A merge source is retired only while a live target holds its content,
+  decided in a commit serialized with the target's delete ("Custody of
+  the sources"). A target that is deleted, absent or unusable ends the
+  job without success, keeps every source not yet retired, and never
+  writes a row at the target id. Processing outcome is a separate
+  question: a `failed` or `degraded` target still holds the merged
+  transcript and audio, so it is a live holder.
 
 The chain keeps upstream's cleanup steps even where the port disables the
 provider that feeds them. Disabling a route or a writer does not disable the
@@ -4610,7 +4681,9 @@ collections, and `key` on `lake_upload_candidates`.
           ("Sibling paths that reuse the chain"), and
           `dispatch_merge_completed`. While `target_processing` is
           `pending` or `running` no source is deleted and no completion
-          is sent.
+          is sent. A settle that ends at `target_deleted` ends the
+          continuation there: no webhook, no source loop and no
+          completion (item 6).
        3. Settle processing. The target's `processing_admitted_at` cannot
           say whether a processor is running: `create_processing_conversation`
           stamps it when the provisional row is created
@@ -4624,14 +4697,16 @@ collections, and `key` on `lake_upload_candidates`.
           it starts, and only a renewal made after that claim counts as a
           live processor. After a `checkpoint`, the continuation reads the
           job and the target and acts on what it finds:
-          - `target_processing` is `settled`, `degraded` or
-            `target_deleted`: nothing to do.
-          - The target row is absent and
-            `u/deleted_conversations/{merge_target_id}` exists: the user
-            deleted the merged conversation after the seal, which is an
-            ordinary delete of a kept conversation. The settle transaction
-            (below) writes `target_processing='target_deleted'` and step 8
-            does not run.
+          - `target_processing` is `settled` or `degraded`: nothing to
+            settle; the source loop runs under item 6's custody check.
+          - The target is deleted: the job carries `target_deleted_at`
+            (item 6), the target row is absent or `deleted`, or
+            `u/deleted_conversations/{merge_target_id}` exists. The user
+            deleted the merged conversation after the seal, an ordinary
+            delete of a kept conversation, and the job can no longer
+            retire anything. Step 8 does not run, and the job ends at
+            `target_deleted` (item 6), which is not a success. This case
+            is checked first, whatever `target_processing` holds.
           - `target_processing` is `pending` and the target is
             `processing`: no attempt was ever claimed,
             whatever the stub's timestamp says. It claims one and runs step
@@ -4692,13 +4767,14 @@ collections, and `key` on `lake_upload_candidates`.
           from_mode='conversation_merge', to_mode='complete_without_processing',
           reason='other', outcome='degraded')`. Last, one settle transaction
           reads the job (`owned` at its epoch) and the target, refuses
-          unless the target is `completed` or `failed` (or absent with its
-          tombstone, for `target_deleted`), and writes
+          unless the target is `completed` or `failed` (a deleted target
+          goes to item 6 instead), and writes
           `target_processing='settled'`, or `'degraded'` when either
-          fallback ran, with the lease renewal on the job, and deletes
-          `merge_processing_job` on the target when the row exists. Any
-          failure raises, the run answers `recovery_pending`, and the next
-          run settles again.
+          fallback ran, with the lease renewal on the job. It keeps
+          `merge_processing_job` on the target, which now also marks it
+          as the holder the job's sources depend on (item 6), until the
+          job ends. Any failure raises, the run answers
+          `recovery_pending`, and the next run settles again.
        4. `finish` (`conversation_merge_jobs.py:182-194`) also refuses a job
           whose `target_processing` is `pending` or `running`, so no path
           marks the job `completed` while processing is owed.
@@ -4711,6 +4787,94 @@ collections, and `key` on `lake_upload_candidates`.
           dead-letters after five sealed attempts (`begin_recovery`,
           `conversation_merge_jobs.py:216-226`, manual recovery, with its
           fallback record) leaves the target to the sweep.
+       6. Custody of the sources. The seal marks each source
+          (`transcript_corrections_moved_to`, `review_overlay_merge.py:110-121`)
+          and leaves it bound to the job, but marking is not retiring:
+          until a source's tombstone commits, its row, audio and
+          correction state are a recoverable copy. Upstream's
+          `resume_source_cleanup` keeps them when the survivor is absent
+          or `deleted` (`MergeLeaseLost('merge survivor unavailable; retain
+          remaining sources')`, `merge_conversations_job.py:111-113`) and
+          reaches manual recovery after five attempts. But it checks the
+          survivor once, before its loop, so a target delete that lands
+          between two sources lets the loop retire the rest against a
+          deleted target. Settling step 8 says nothing about this. The
+          port keeps the guard and makes it hold at each source:
+          - The target's delete marks the job. `record_deletion(uid, cid)`
+            (step 2 of the chain) reads the conversation row in its
+            tombstone transaction. When the row carries
+            `merge_processing_job=J` and J is not terminal, the same
+            transaction writes `target_deleted_at=<now>` on J's
+            document. That is the delete's first durable effect, so
+            every later step of the cascade comes after it. A row
+            without the marker costs one more read and nothing else.
+          - Each source's retirement checks the job. The first commit of
+            a source's retirement, its tombstone `create` (step 1 of
+            "Sibling paths that reuse the chain", and the "Row gone"
+            branch), runs as `record_deletion(uid, source,
+            merge_custody=(job_id, epoch))`. Its transaction reads the
+            job document, checks `owned` at the epoch, refuses with
+            `MergeTargetDeleted` when `target_deleted_at` is set, reads
+            the target row and refuses when it is absent or `deleted`,
+            and renews the lease, which writes the job document. The
+            target's delete writes that document too, so the two
+            commits conflict on it in the adapter's `SERIALIZABLE`
+            transactions: the second to commit aborts with `Aborted`,
+            and the SDK retry rereads the job. A source tombstone that
+            commits first was decided while the target held the
+            source's content, and that source's retirement runs to the
+            end. A target delete that commits first makes every later
+            source's check refuse. A source whose tombstone already
+            exists is a replay of a decision made earlier and continues
+            (`AlreadyExists`, as today).
+          - Outcome. On `MergeTargetDeleted`, or when step 3 finds the
+            target deleted, one owned transaction writes
+            `target_processing='target_deleted'`, `status='dead_letter'`
+            and `failure_code='merge_target_deleted'` on the job,
+            removes `merge_processing_job` from the target row if it
+            still exists, and the run calls `record_fallback(component='other',
+            from_mode='conversation_merge', to_mode='manual_recovery',
+            reason='other', outcome='degraded')` and answers
+            `manual_recovery`. That is the terminal state upstream
+            reaches after five refused attempts, reached on the first.
+            No held webhook and no `dispatch_merge_completed` is sent.
+            Nothing is written at the target id; its tombstone stays
+            and its delete chain finishes as for any conversation. Every
+            source not yet tombstoned keeps its row, `merging` status,
+            binding, `chunks/` and `raw-live/` audio, as upstream's
+            dead-letter keeps them, for manual recovery. A source retired
+            before the delete is gone with the target that held its
+            content, as if the user had deleted the merged conversation
+            after the merge completed.
+          - Deleted after the last source: when `target_deleted_at` is
+            set only after every source's tombstone committed, every
+            source was retired against a live target and the job's duty
+            is done. `finish` records `completed`, and
+            `dispatch_merge_completed` is skipped, so no completion names
+            a target that no longer exists (the app's pending-merge
+            watch refetches its list instead, `conversation_provider.dart:2202-2236`).
+          - `finish` removes `merge_processing_job` from the target row
+            in its own commit when the row exists.
+          - A second merge that names this target as a source would
+            retire it while this job still depends on it. `admit` refuses
+            a source whose row carries `merge_processing_job` naming a
+            job that is not terminal, in the same check and with the
+            same `None` it returns for any unavailable source
+            (`conversation_merge_jobs.py:47-57`), so the second merge is
+            refused until this job ends.
+
+          Rejected alternatives: releasing the remaining sources
+          automatically (status back to `completed`, binding and seal
+          marks cleared). The seal moved their correction journals to
+          the target, which the target's delete erased (8d.1), so a
+          released source would show an overlay whose journal and Undo
+          no longer exist, and the server cannot tell whether the user
+          meant to keep the sources by deleting the merge; upstream's
+          manual recovery owns that call. Re-reading the target before
+          each source in its own read: the read and the delete's
+          tombstone are separate commits on different documents, so a
+          delete can land between the check and the source's tombstone.
+          Only a write that both commits make orders them.
 
        Created webhooks are held in memory, as upstream holds them, so a
        stop after a step 8 that is not rerun sends none; upstream loses
@@ -4755,8 +4919,14 @@ collections, and `key` on `lake_upload_candidates`.
           conversation `(uid, cid)` when its document path is
           `users/{uid}/conversations/{cid}` or below it, when it is the
           sibling tombstone `users/{uid}/deleted_conversations/{cid}`, or
-          when it is an `s3_erased_prefixes` row whose data names that
-          `uid` and `conversation_id`. The last two are the first durable
+          when it is the `create` of an `s3_erased_prefixes` row whose data
+          names that `uid` and `conversation_id` (the only write that
+          collection admits: its rows are immutable, "S3 writes whose
+          outcome is unknown"). The sweep's `s3_erased_prefix_sweep`
+          state documents name no conversation, so a sweep saving its
+          place, backoff or next visit on a row recorded before the fence
+          turned `rolled_back` is never refused; it adds no scope, and it
+          cannot change any. The last two are the first durable
           effects of every conversation erasure (item 7), so a refused
           erasure stops before it records intent, retracts anything or
           touches S3, not at its final row delete. No row: the write goes ahead. `rolled_back`: the
@@ -4845,7 +5015,9 @@ collections, and `key` on `lake_upload_candidates`.
             `services/conversation_finalization.py:560-566`).
        6. After the seal nothing changes: there is no fence row and no
           `merge_target_pending`, and every writer behaves as upstream
-          does. Only the orphan sweep and the settle step read
+          does, except that a delete of the target marks its job
+          ("the seal records a processing obligation", item 6). Only the
+          orphan sweep, the settle step and `record_deletion` read
           `merge_processing_job`.
        7. Erasure entries. Every retained path that erases a
           conversation's content makes a checked commit (item 2) before
@@ -4892,7 +5064,8 @@ collections, and `key` on `lake_upload_candidates`.
      before it is refused, the seal never adopts a target a delete has
      tombstoned, no processor effect for the target can land before a
      seal, every sealed
-     run settles step 8 before it deletes a source, and a copy whose
+     run settles step 8 before it deletes a source, no source is retired
+     after the target's delete has committed, and a copy whose
      outcome is still unknown is deleted by the reaper or the sweep
      whenever S3 completes it.
 - `erase_accepted_conversation` (`conversations.py:1544`): reached only when
@@ -5148,13 +5321,55 @@ adapter and moto S3:
     the job records `degraded`, one fallback record is emitted, and the
     sources are deleted. In every case `finish` refuses while the job holds
     `pending` or `running` (a direct call in the test returns `False`).
-  - Delete after the seal, before settlement: the worker stops after the
-    seal commits and before the claim; `DELETE ?cascade=true` on the
-    target answers 204 as for any conversation (no fence after the seal).
-    The recovery run finds the row absent and its tombstone present, records
-    `target_deleted` without a second `process_conversation` call, and
-    deletes the sources. A settle that requires a terminal target row
-    retries forever and fails this case.
+  - Target delete versus source custody, ordered with latches, no load.
+    Three sources A, B and C. In every run the `DELETE ?cascade=true` on
+    the target is the actual route and chain and answers 204 (no fence
+    after the seal), and its tombstone transaction writes
+    `target_deleted_at` on the job (write log).
+    - Before settlement: the worker stops after the seal commits and
+      before the claim, and the target is deleted. The recovery run makes
+      no `process_conversation` call, records `target_deleted`,
+      `status='dead_letter'` and `failure_code='merge_target_deleted'`,
+      emits one `manual_recovery` fallback record and answers
+      `manual_recovery`. A, B and C keep their rows, `merging` status,
+      `merge_job_id` and seal marks, and their `chunks/` and `raw-live/`
+      objects; no source tombstone exists; no row exists at the target
+      id afterwards (`GET` answers 404); no `dispatch_merge_completed`
+      and no created webhook is sent. A settle that requires a terminal
+      target row retries forever and fails this case, and one that goes
+      on to the source loop deletes the sources and fails it.
+    - Before the first source tombstone: the run settles, then is held
+      before A's custody transaction while the target is deleted. A's
+      `record_deletion` raises `MergeTargetDeleted` with nothing written,
+      and the outcome is the one above, with all three sources intact.
+    - After partial cleanup: A is retired fully, the loop is held before
+      B's custody transaction, and the target is deleted. B's check
+      refuses, B and C are intact, A's tombstone stays and its row and
+      audio are gone, and the job dead-letters as above.
+    - Racing commits: B's custody transaction is latched after it reads
+      the job document and before its commit, and the target's
+      tombstone transaction runs. (a) Released so that B commits first:
+      the delete's transaction aborts on the job document, retries and
+      commits; B's retirement runs to the end, and C's check refuses and
+      C is intact. (b) Released so that the delete commits first: B's
+      commit aborts, its retry reads `target_deleted_at` and refuses, and
+      B and C are intact. Neither run ends with a source tombstone
+      committed after the target's.
+    - Deleted after the last source: the loop retires A, B and C, then
+      the target is deleted before `finish`. The job records
+      `completed`, and `dispatch_merge_completed` is not sent.
+    - Normal sealed-merge control: no delete. Every source is retired,
+      the job records `completed`, `merge_processing_job` is removed from
+      the target in `finish`'s commit, and `dispatch_merge_completed` is
+      sent once with a target the app fetches as `completed`.
+    - Re-merge while held: with the loop held before B, a merge naming
+      the target and an unrelated conversation is refused by `admit`,
+      binds neither, and the held job then completes as in the control.
+    Mutation controls: a custody check that reads the target in its own
+    transaction instead of writing the job document lets racing run (b)
+    retire B after the delete, and a loop that checks the survivor only
+    once before it starts (upstream's shape) retires B and C in the
+    partial-cleanup run; both fail.
   - All-discarded control: two completed discarded sources, run with and
     without `reprocess`, each stopped right after the seal and resumed. The
     target ends `completed` and still `discarded`, the job records
