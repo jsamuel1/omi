@@ -2176,7 +2176,8 @@ The session document `u/chat_sessions/{S}` gains two fields:
 | `file_op`, absent when no delete is in flight | `{op_id, record_id, kind, epoch, file_ids, lease_until, destroyed_at}`. `op_id` names the worker that may write the operation's next step, and a takeover replaces it. `record_id` names the operation itself: the claim sets it to the claim's `op_id` and nothing changes it, so it still names the request that claimed after a takeover. `kind` is `clear_keep` (explicit `DELETE /v2/messages`), `clear_drop` (implicit `DELETE /v2/messages`, `DELETE /v1/messages`) or `delete` (`DELETE /v2/chat-sessions`). `epoch` is the claim's epoch. `file_ids` is the list the claim read. `destroyed_at` is written by the completion transaction of a `clear_keep` |
 
 Each claim also creates an **operation record** `u/chat_session_ops/{record_id}`:
-`{session_id, kind, epoch, state, at, expires_at}`. `state` is `claimed`,
+`{session_id, kind, epoch, file_ids, state, at, terminal_at, expires_at}`.
+`file_ids` is the claim's list. `state` is `claimed`,
 `completed`, `released` or `settled`. Only the operation's own completion
 transaction writes `completed`; only `release` and a recovery that releases
 write `released`; only the operation's own last settle (or the recovery that
@@ -2184,10 +2185,25 @@ settles it) writes `settled`. The record outlives `S`, so it is the one fact
 that says whether *this* request's delete committed. A request credits
 success only from its own record, never from the state of `S`: a missing
 `S`, or a `destroyed_at` in a `file_op` with another `record_id`, may be
-another request's work. Records are kept for 24 hours (`expires_at`), far
-longer than any request can live behind the ALB idle timeout (see
-"Hosting"), and the retry owner deletes expired ones. A record a request
-cannot find is read as not completed.
+another request's work.
+
+**Record retention follows the cleanup, not the request.** `claimed` and
+`completed` are open states: the operation still owes a release or a settle,
+and only its record can say which. Recovery is request-driven (a link, a
+delete, or the retry owner on the next chat clear), so it can come days
+later, and a record in an open state carries no `terminal_at` or
+`expires_at` and is never deleted. The transaction that writes `released` or
+`settled` also writes `terminal_at = now` and
+`expires_at = now + CHAT_SESSION_OP_RESPONSE_RETENTION_SECONDS` (86,400 s).
+From then on the record only answers a late `release` from a worker whose
+answer was lost, and 24 hours is far longer than any request can live behind
+the ALB idle timeout (see "Hosting"). The retry owner's sweep (below) deletes
+a record only in a transaction that re-reads it and finds a terminal state
+and `expires_at < now`. Open records are absent from the sweep's
+`expires_at` range query, so neither its age nor a bounded or failed scan
+can remove a record that a cleanup still needs. A stale worker that finds no
+record after the terminal retention has passed answers 409
+`chat_delete_superseded`; nobody is waiting for that answer any more.
 
 The file row `u/files/{f}` gains four fields, written through
 `add_multi_files` (`database/chat.py:701`) by all four upload callers:
@@ -2195,7 +2211,7 @@ The file row `u/files/{f}` gains four fields, written through
 | Field | Meaning |
 | --- | --- |
 | `session_refs: list[str]`, `[]` at upload | The sessions that linked this file. It is an index. A reference counts only when the session also exists and lists the file in its `file_ids`, checked inside the transaction that uses it. That check is the **live-reference** rule below |
-| `cleanup_claims: dict[str, {epoch, at}]`, `{}` by default | One entry per session whose delete is in flight, keyed by session id, holding that claim's epoch and time. It is the retry pointer written before anything is destroyed. Two chats that share the file and are deleted together each hold their own entry |
+| `cleanup_claims: dict[str, {epoch, record_id, at}]`, `{}` by default | One entry per session whose delete is in flight, keyed by session id, holding that claim's epoch, its operation record id and time. It is the retry pointer written before anything is destroyed, and `record_id` lets the retry owner find the operation even after `S` is gone. Two chats that share the file and are deleted together each hold their own entry |
 | `cleanup_claimed_at`, absent when `cleanup_claims` is empty | The oldest entry's time. Every transaction that changes `cleanup_claims` rewrites it, so the retry owner finds old claims with one range query |
 | `cleanup_pending_at`, absent by default | No live reference is left, and the row is waiting only for S3. It blocks links, and the thumbnail route answers 404 for it |
 
@@ -2278,8 +2294,9 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    calls `recover_chat_session_op(uid, S)` and claims in a new transaction.
    The claim mints a new `op_id` (uuid4), sets `S.file_epoch += 1`, writes
    `S.file_op = {op_id, record_id: op_id, kind, epoch: S.file_epoch, file_ids: S.file_ids, lease_until}`,
-   creates the operation record with `state=claimed`, and sets
-   `cleanup_claims[S] = {epoch, at: now}` on every listed row. If the
+   creates the operation record with `state=claimed` and the claim's
+   `file_ids`, and sets
+   `cleanup_claims[S] = {epoch, record_id, at: now}` on every listed row. If the
    transaction fails after the SDK's retries, the route answers 500 and
    nothing has been deleted: no message, session, row or object.
 2. **Destroy, fenced.** `clear_chat` and `delete_chat_session(cascade_messages=True)`
@@ -2297,6 +2314,12 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
      `:1714-1715`) goes, because the completion transaction deletes the
      session.
 
+   When the claim's `file_ids` is empty there is nothing to settle, so the
+   completion transaction writes `settled` (with `terminal_at` and
+   `expires_at`) instead of `completed`, and a `clear_keep` also removes
+   `S.file_op` in it. No row carries a claim that could lead the retry owner
+   back to such an operation, so it must not be left open.
+
    No link can add a file to `S` while `file_op` exists, so the detached list
    is everything `S` lists. The route answers success only after the
    completion transaction commits. From that commit on, `S` lists no cleared
@@ -2312,7 +2335,7 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    | `completed` | held, or `S` gone | settles (step 3) as this operation: the completion committed and its answer was lost | success |
    | `completed` | taken over (`S` exists with another `op_id`) | nothing; the takeover settles it | success |
    | `settled` | any | nothing | success |
-   | `claimed` | held | removes `S.file_op`, sets the record to `released`, then removes each listed row's `cleanup_claims[S]` whose epoch is the operation's | 500, as today |
+   | `claimed` | held | in one transaction removes `S.file_op` and sets the record to `released` (with `terminal_at` and `expires_at`), then removes each listed row's `cleanup_claims[S]` whose epoch is the operation's | 500, as today |
    | `claimed` or `released`, or no record | lost (taken over, or `S` gone) | nothing | 409 `chat_delete_superseded` |
 
    A lost fence with an unfinished record means a recovery took the
@@ -2338,8 +2361,10 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    is left for those sessions. In both cases `cleanup_claims[S]` is removed
    when its epoch is the operation's. Another session's entry is left for its
    own delete. After the last batch, one transaction sets the record to
-   `settled`, and for a `clear_keep` it is fenced and also removes
-   `S.file_op`, so the chat accepts attachments again. The route reaches
+   `settled` with `terminal_at` and `expires_at`, and for a `clear_keep` it
+   is fenced and also removes `S.file_op`, so the chat accepts attachments
+   again. The record's terminal retention starts only here, when nothing is
+   left for it to decide. The route reaches
    settle only after its own completion transaction committed, or after
    `release` found its own record `completed`. If settling fails, including
    with `StaleChatOperation` because a takeover now holds the fence, the
@@ -2387,6 +2412,27 @@ on with the same operation under the new id, and decides by that record:
   committed. Recovery runs steps 3 and 4 for `file_op.file_ids`, then sets
   the record to `settled`. The stalled worker's own `release` then answers
   success, which is true: its request did complete.
+- `released` or `settled`, or no record: an open record is never swept, so
+  this means the transaction that wrote the terminal state did not also
+  remove `file_op` (a bug or hand-edited data), not an expiry. Recovery
+  trusts only `S.file_op` itself, whose fields this operation wrote: with
+  `destroyed_at` set it settles `file_op.file_ids` through the guarded
+  orphan settle below and removes `file_op`; without it, it removes
+  `file_op` and this operation's row claims, so the files stay attached.
+  Either way it logs `chat_op_record_inconsistent` at error level and calls
+  `record_fallback(component='other', from_mode='chat_op_record', to_mode='file_op_fields', reason='other', outcome='recovered')`.
+  It never leaves `file_op` in place, so the chat always admits attachments
+  again.
+
+**Guarded orphan settle.** `settle_orphaned_session_refs(uid, S, file_ids)`
+is step 3 without the record check. Its guard is the session itself: each
+transaction reads `S` and proceeds only when `S` is gone, or when it is
+running the inconsistent-record branch above under the fence it just took.
+It removes `S` from each row's `session_refs` and `cleanup_claims[S]`,
+marks a row with no live reference pending, and hands pending rows to
+step 4. It is safe without the record because a missing `S` is never a live
+reference and session ids never return, so it can only drop a reference no
+reader can follow. It never answers a request.
 
 **Retry owner.** `FileChatTool.retry_pending_cleanup(uid, limit=100)`
 handles two kinds of row for the uid:
@@ -2394,16 +2440,28 @@ handles two kinds of row for the uid:
 - rows with `cleanup_pending_at`, which go through step 4;
 - rows whose `cleanup_claimed_at` is older than
   `CHAT_FILE_CLAIM_STALE_SECONDS` (600 s). The age only selects candidates;
-  it decides nothing. For each entry `(S, epoch)` it reads `S`. When `S` is
-  gone, some operation's destroy completed. The row gets step 3 for `S`,
-  then step 4 if that made it pending. This acknowledges no request: it only
-  removes a session that can never return from the row's references. When
-  `S.file_op.epoch == epoch`, it calls
+  it decides nothing. For each entry `(S, epoch, record_id)` it reads `S`.
+  When `S` is gone, some operation's destroy completed, and the entry's
+  `record_id` locates the operation. If that record is `completed`, the
+  retry owner settles the whole operation: step 3 for every id in the
+  record's `file_ids`, step 4 for the rows that made pending, then the
+  record to `settled`, so no other row of the same delete waits for its own
+  scan. If the record is terminal or missing (a `released` operation whose
+  row cleanup failed before a later delete removed `S`, or a terminal record
+  past its retention), the row gets the guarded orphan settle for `S`. This
+  acknowledges no request: it only removes a session that can never return
+  from the row's references. When `S.file_op.epoch == epoch`, it calls
   `recover_chat_session_op(uid, S)`, which decides by the lease. When `S`
   has no operation, or one with another epoch, the entry belongs to a
   released operation whose row cleanup failed, and the entry alone is
   removed. A completed `clear_keep` cannot leave such an entry, because its
   operation is removed only after every listed row is settled.
+
+Each call also sweeps terminal records: it queries `u/chat_session_ops`
+for `expires_at < now` (limit 100) and deletes each in a transaction that
+re-reads the record and deletes it only when its state is `released` or
+`settled` and `expires_at < now`. Open records have no `expires_at`, so the
+query never returns them.
 
 It never selects a row that no claim reached, so another session's
 attachments are never touched. Every entry calls it first, best effort: an
@@ -2417,13 +2475,76 @@ Entry points:
 
 | Entry | Order after the port |
 | --- | --- |
-| `DELETE /v2/messages`, implicit session (`routers/chat.py:322`) | resolve target → retry → claim (`clear_drop`) → fenced `clear_chat`, whose completion transaction deletes `S` → settle → delete objects and rows |
-| `DELETE /v2/messages`, explicit `chat_session_id` | resolve target → retry → claim (`clear_keep`) → fenced `clear_chat`, whose completion transaction removes the ids from `S.file_ids` and sets `destroyed_at` → settle → remove `S.file_op` → delete objects and rows. `S` is kept. A settle failure still answers success, because the completion transaction already removed the files from the chat |
-| `DELETE /v1/messages` (`routers/chat.py:1683`) | as the implicit `DELETE /v2/messages`. It is mounted with the retained `chat` module, so it gets the same claim |
-| `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim (`delete`) → fenced `delete_chat_session(cascade_messages=True)`, whose completion transaction deletes `S` → settle → delete objects and rows. It deletes no files today. The claim runs while `S` still lists its `file_ids` |
+| `DELETE /v2/messages`, implicit session (`routers/chat.py:322`) | resolve target → retry → claim (`clear_drop`) → fenced `clear_chat`, whose completion transaction deletes `S` → settle → delete objects and rows → welcome `Message` in a new session (below) |
+| `DELETE /v2/messages`, explicit `chat_session_id` | resolve target → retry → claim (`clear_keep`) → fenced `clear_chat`, whose completion transaction removes the ids from `S.file_ids` and sets `destroyed_at` → settle → remove `S.file_op` → delete objects and rows → welcome `Message` in `S` (below). `S` is kept. A settle failure still answers success, because the completion transaction already removed the files from the chat |
+| `DELETE /v1/messages` (`routers/chat.py:1683`) | as the implicit `DELETE /v2/messages`, welcome included (`routers/chat.py:1717`). It is mounted with the retained `chat` module, so it gets the same claim |
+| `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim (`delete`) → fenced `delete_chat_session(cascade_messages=True)`, whose completion transaction deletes `S` → settle → delete objects and rows → `{"status": "ok"}`. It deletes no files today. The claim runs while `S` still lists its `file_ids`. It answers a status only: no welcome, no Bedrock call, no write after settle. The app then starts a fresh chat on its own (`chat_history_state.dart:106-118`) |
 | A second delete of a chat whose delete is in flight | 409 `chat_delete_in_progress` while the first lease is live; after it expires, recovery, then a new claim |
 | A delete whose worker resumes after a takeover | its fenced writes raise `StaleChatOperation`; `release` answers from its own operation record: success when that record is `completed` or `settled`, 409 `chat_delete_superseded` otherwise, whatever `S` now shows |
 | Account deletion | the `{uid}/` prefix purge |
+
+**Response: the post-clear welcome `Message`.** Both messages routes answer
+with a new AI message, not a status. Their last line is
+`initial_message_util(uid, app_id, chat_session_id=...)` (`routers/chat.py:358`,
+`:1717`), the same helper as `POST /v2/initial-message`. The app depends on
+that body: `clearChatServer` (`messages.dart:115-130`) decodes it with
+`ServerMessage.fromGeneratedWireJson` and throws on any non-200, and
+`ChatHistoryState.clearChat` (`chat_history_state.dart:304-323`) replaces the
+shown list with it only when that succeeds. On a throw it shows the
+"Something went wrong" snackbar and keeps the old list on screen. Released
+clients decode the same body, so the response shape stays.
+
+The helper does five things after the delete, each with its own dependency:
+
+| Step | Today | After the port |
+| --- | --- | --- |
+| Session | explicit: `get_chat_session_by_id(uid, S)`, 404 when absent (`utils/chat.py:74-77`). Implicit and v1: `acquire_chat_session(uid, app_id)` (62-67), which finds no session (the delete just removed it) and creates `u/chat_sessions/{S'}` with a uuid4 id | unchanged reads and write on the document store. The welcome of an implicit clear lands in `S'`, which the next legacy `GET /v2/messages` lists |
+| History | `get_messages(limit=5)` for the session or app (80-83). After a clear it is empty, except a turn without attachments that landed after the claim | unchanged |
+| App | `get_available_app_by_id(app_id, uid)` (89): Redis `apps:{id}`, then `apps/{id}` | the port skips the call when `app_id` is `None`, so the adapter never sees `document(None)`, which Firestore answers with an auto-id. Apps are cut, so the MVP app id is always `None` and the plain Omi prompt is used |
+| Generation | `initial_chat_message` (`utils/llm/chat.py:73-95`): `get_prompt_memories` reads the owner's name (`get_user_name`, through the Cognito user lookup adapter, then `users/{uid}`) and up to `PROMPT_MEMORY_LIMIT` items from `u/memory_items`; then `get_llm('chat_responses').invoke(prompt)` inside `track_usage(uid, Features.CHAT)`, which flushes to `u/llm_usage` | `chat_responses` resolves to Bedrock Converse, `au.anthropic.claude-haiku-4-5-20251001-v1:0` (see "LLM"). The post-clear call passes `request_timeout=CHAT_WELCOME_TIMEOUT_SECONDS` (20 s) and `max_retries=0`: one attempt, so a clear never waits the default 2 × 120 s. `initial_chat_message` gains those two optional arguments; `POST /v2/initial-message` keeps the defaults |
+| Persistence | `add_message` then `add_message_to_chat_session` (114-115), two writes | `chat_db.add_welcome_message(uid, session_id, message)`: one transaction that reads the session and, while it exists, creates the message and appends its id to `message_ids`. It returns `False` and writes nothing when the session is gone. The welcome names no file, so it takes no file fence. The mentor side effect of `add_message` runs after the commit |
+
+The welcome runs after settle and object deletion, so no lease is held while
+Bedrock answers, and its latency cannot expire a lease or hand the operation
+to a takeover.
+
+**Decision: once the clear has committed, the route always answers 200 with
+a decodable `Message`.** The clear is the user's request, and it is done. A
+non-200 from here would leave the old list on screen over an empty history.
+The helper therefore catches each failure and degrades, with one
+`record_fallback` per degraded welcome:
+
+| Failure after the committed clear | Answer | `record_fallback` |
+| --- | --- | --- |
+| Name or memory read, or the Bedrock call, raises or times out (`ReadTimeoutError`, `ThrottlingException`, any `ClientError`), or the usage flush raises | `text = CHAT_WELCOME_FALLBACK_TEXT` ("Chat cleared. What's on your mind?"), persisted as usual | `component='other', from_mode='chat_responses', to_mode='static_welcome'`, `reason` `timeout`, `provider_rate_limited` or `other`, `outcome='degraded'` |
+| Explicit: `S` is gone when the helper reads it or when the welcome commits (a `DELETE /v2/chat-sessions/{S}` ran after this clear settled) | the static text, not persisted, `chat_session_id: null`; no Bedrock call when `S` was already gone | `from_mode='chat_welcome_persist', to_mode='unpersisted'`, `reason='other'`, `outcome='degraded'` |
+| Implicit or v1: `acquire_chat_session` raises | the same unpersisted static message, `chat_session_id: null` | the same |
+| `add_welcome_message` raises | the built message, generated or static, not persisted | the same |
+
+`id` is always a fresh uuid4 and `created_at` the current time, so every row
+decodes. A failure before the completion transaction (the 500 and 409 rows
+above) answers as listed there and never calls the helper, so a request
+that deleted nothing never reaches Bedrock.
+
+**Client: keep the legacy cache in step.** The legacy loader shows
+`cachedMessages` whenever the implicit thread's server list is empty
+(`chat_history_state.dart:278-283`), and `clearChat` never rewrites that
+cache. An unpersisted welcome would therefore bring the pre-clear history
+back on the next load. The port's Flutter change: after a successful
+`clearChatServer` with no `chatSessionId` and an empty app id, `clearChat`
+sets `SharedPreferencesUtil().cachedMessages = messages`, so the cache holds
+only the welcome.
+
+**Rejected: answer 500 when the welcome fails.** The messages, the
+session's file list and the file cleanup have already committed. The app
+would keep showing the deleted history, and a retry would clear an empty
+chat and fail the same way while Bedrock is down.
+**Rejected: generate the welcome before the delete.** Its prompt would read
+the history being deleted, and its write would land in the chat the destroy
+batches are emptying.
+**Rejected: answer the messages routes with a status, as
+`DELETE /v2/chat-sessions` does.** Every shipped client decodes a `Message`
+from the body, so the delete would read as failed.
 
 **Rejected: keep the base order, with file cleanup after `clear_chat`.** A
 claim failure would answer 500 after the messages were already gone.
@@ -2443,6 +2564,15 @@ After a takeover `S` may hold a later request's result. A `delete` whose
 worker stalled would read a later explicit clear's `destroyed_at`, or a
 later delete's missing `S`, and answer success for a delete that never ran.
 The operation record is written only by the operation it names.
+**Rejected: expire operation records a fixed time after the claim** (a TTL
+from `at`, or a document-store TTL policy on a field set at claim). Request
+lifetime bounds only the response, not the cleanup. A clear whose worker
+dies after its completion transaction leaves `S.file_op` and the row claims
+in place until a link, a delete or the next retry scan recovers it, which
+can be days later. If its `completed` record had expired by then, recovery
+could neither settle nor release, and the chat would refuse attachments for
+ever. Retention therefore starts at the terminal state, and the sweep
+checks that state in the transaction that deletes.
 **Rejected: let a second delete overwrite the first claim, and treat an old
 claim as abandoned.** The first worker's `release` would then clear the
 second's claim, and a slow but live worker would be overtaken while still
@@ -2515,7 +2645,8 @@ the URL's own expiry is later.
      delete objects. The turn resumes and `add_turn_message` raises
      `StaleChatEpoch`. The stream carries the `chat_cleared` shape, no agent
      call was made, `u/messages` holds no document naming `f`, and
-     `GET /v2/messages?chat_session_id=S` returns only the initial message.
+     `GET /v2/messages?chat_session_id=S` returns only the clear's welcome
+     message.
      `DeleteObjects` named `f`'s keys exactly once.
   2. Same, but the turn resumes while the clear is held after its claim. The
      message write is refused the same way, and the clear then finishes.
@@ -2594,17 +2725,53 @@ the URL's own expiry is later.
   the settle raises. The route answers success and `record_fallback` fires.
   At once, `search_files_tool` run in `S` answers that the chat has no files
   and reads neither `f` nor `g`, `GET /v2/messages?chat_session_id=S`
-  returns only the initial message, and a link into `S` returns
-  `linked=[]`. The test then simulates a restart: a fresh process with
-  empty caches, the clock past both the lease and
-  `CHAT_FILE_CLAIM_STALE_SECONDS`. The next `retry_pending_cleanup` recovers
-  the operation and settles it: `f`'s objects and row are deleted, `g`'s
-  are kept with `session_refs == ['T']`, `search_files_tool` in `T` still
-  reads `g`, `S.file_op` is gone, and a new link into `S` succeeds.
-- Failure between destroy and settling, cascade entries: the settle raises
-  after `S` is gone. The route answers success. The next
-  `retry_pending_cleanup`, with the clock past `CHAT_FILE_CLAIM_STALE_SECONDS`,
-  settles the rows and deletes `f` but keeps a file another live chat lists.
+  returns only the welcome message the clear answered with, and a link into
+  `S` before the lease expires returns `linked=[]`. The test then simulates
+  a restart: a fresh process with empty caches and the clock 72 hours on,
+  three times `CHAT_SESSION_OP_RESPONSE_RETENTION_SECONDS`. It first runs
+  the record sweep alone and asserts that the record is still there,
+  `completed`, with no `expires_at`. Two triggers are each one variant:
+  1. the next `retry_pending_cleanup` (a clear of another chat) recovers the
+     operation and settles it;
+  2. no retry scan runs, and the first attachment link into `S` finds the
+     expired lease, recovers and settles, and then links its own file.
+  Either way: `f`'s objects and row are deleted, `g`'s are kept with
+  `session_refs == ['T']` and no `cleanup_claims[S]`, `search_files_tool` in
+  `T` still reads `g`, `S.file_op` is gone, a new link into `S` (variant 1)
+  or the triggering link (variant 2) returns its file in `linked`, and the
+  record is `settled` with `expires_at` 24 hours after the settle. A sweep
+  25 hours later deletes the record, and one 23 hours later does not.
+- Failure between destroy and settling, cascade entries, with `f` only in
+  `S` and `g` also in `T`: the settle raises after `S` is gone. The route
+  answers success. After a restart with the clock 72 hours on, the sweep
+  leaves the `completed` record in place. The next `retry_pending_cleanup`
+  selects `f`'s or `g`'s stale claim, finds `S` gone, reads the record
+  through the entry's `record_id`, and settles every id in the record's
+  `file_ids` in that one call: `f` is deleted, `g` is kept with
+  `session_refs == ['T']`, neither row keeps `cleanup_claims[S]`, the record
+  is `settled`, and a new attachment in `T` links. A variant deletes the
+  record by hand before the scan: the rows get the guarded orphan settle
+  and end the same way, and no request is answered.
+- Worker dies after its claim, explicit entry, no completion: the clock
+  moves 72 hours on and the sweep runs; the record is still `claimed`. The
+  next attachment link into `S` recovers: the record becomes `released`,
+  `S.file_ids` still lists `f` and `g`, no `DeleteObjects` call is made,
+  `search_files_tool` in `S` still reads `f`, and the link returns its new
+  file in `linked`. The same with a zero-file chat, where no row carries a
+  claim: only the link or a second delete of `S` can find the operation,
+  and either recovers it.
+- Zero-file clear: the completion transaction writes `settled` with
+  `expires_at`, a `clear_keep` leaves no `S.file_op`, and no record in an
+  open state remains.
+- Inconsistent record: `S.file_op` exists while its record is `settled`, or
+  missing. Recovery with `destroyed_at` set settles `file_op.file_ids` through
+  the orphan settle; without it, it removes `file_op` and the row claims.
+  Both remove `file_op`, log `chat_op_record_inconsistent` and call
+  `record_fallback`, and the next link into `S` succeeds.
+- Sweep guard: an open record given a stray past `expires_at` is returned by
+  the sweep's query, and the sweep's transaction re-reads it, finds
+  `claimed`, and deletes nothing. A `settled` record with `expires_at` in
+  the future is not returned at all.
 - Concurrent deletes of `S` and `T` sharing `f`: both claims coexist in
   `cleanup_claims`. Whichever settle runs second makes `f` pending, and the
   row is deleted once.
@@ -2616,6 +2783,38 @@ the URL's own expiry is later.
   untouched and unmarked. The next cascade call on `T` first retries: the stub
   now deletes `f2`'s keys, `f2`'s row is gone, and `g` is handled by `T`'s own
   cleanup.
+- Post-clear welcome, per messages entry (implicit `DELETE /v2/messages`,
+  explicit `DELETE /v2/messages?chat_session_id=S`, `DELETE /v1/messages`),
+  with a fake Bedrock client:
+  1. Normal: 200 with a body `ServerMessage.fromGeneratedWireJson` decodes.
+     The fake saw exactly one `converse` call for the Haiku profile, with
+     `read_timeout=20` and `total_max_attempts=1`. The message is in `S`
+     (explicit) or in the new session `S'` (implicit and v1), and
+     `GET /v2/messages` for that session returns exactly it.
+  2. The fake raises `ThrottlingException`, then, in a second case, a read
+     timeout: 200 with `CHAT_WELCOME_FALLBACK_TEXT`, persisted the same way,
+     and `record_fallback` with `reason` `provider_rate_limited` and
+     `timeout`. Every delete assertion of the matching normal case holds.
+  3. `add_welcome_message` raises: 200 with the generated text, no
+     `u/messages` document for its id, `record_fallback` with
+     `to_mode='unpersisted'`.
+  4. Explicit only: a latch holds the helper after settle, and
+     `DELETE /v2/chat-sessions/{S}` runs to the end. The clear answers 200
+     with the static text and `chat_session_id: null`, the fake saw no
+     call, and no `u/messages` document exists for its id.
+  5. Implicit only: `acquire_chat_session` raises: the same unpersisted
+     answer.
+  6. A claim that fails (500), a live lease (409) and a superseded worker
+     (409): the fake saw no call and no message was written.
+  7. A settle failure: 200 with a welcome, as in case 1.
+- `DELETE /v2/chat-sessions/{S}`: the body is exactly `{"status": "ok"}`, the
+  fake Bedrock client saw no call, and no message or session was created,
+  also when the settle raises.
+- Flutter unit (`test/providers/`): `clearChat` on the implicit thread with
+  a 200 welcome sets `cachedMessages` to that one message, and a following
+  legacy load that returns `[]` shows the welcome, not the pre-clear
+  history. A non-200 keeps the old list and the cache, and shows the
+  snackbar.
 - A row whose key is outside `{uid}/` stays pending and sends no
   `DeleteObjects` entry for that key. A row with `cleanup_pending_at` set
   refuses a new link, and its thumbnail route answers 404.
