@@ -4508,14 +4508,40 @@ collections, and `key` on `lake_upload_candidates`.
      for the source. A replay of the job's own entry writes nothing but
      the lease renewal. A tombstone the job did not write cedes the
      source to the delete that wrote it, and steps 2 and the settle do
-     not run for it.
-  2. `_delete_conversation_and_related_data(source, merged_into=new)`, which
+     not run for it. The call returns `Retired(donor_ids)` for a new
+     retirement or a replay, where `donor_ids` is the `list[str]` stored
+     in the job's entry (possibly empty), or `Ceded`.
+  2. `_delete_conversation_and_related_data(source, merged_into=new,
+     retired_donor_ids=donor_ids)`, which
      is strict because `merged_into` is set ("Donor branch"): retraction,
      action items, photos and the audio purge raise, `delete_vector` is
      logged (Pinecone cut), then
-     `delete_conversation_with_sync_sources(source, merged_into=new)` purges
+     `delete_conversation_with_sync_sources(source, merged_into=new,
+     retired_donor_ids=donor_ids)` purges
      the source's own donors under the strict branch and runs the source's
-     `delete_conversation`. That includes 8d.1's final transaction, which
+     `delete_conversation`. **Port change:** `retired_donor_ids` is a new
+     keyword of `delete_merged_source`, `_delete_conversation_and_related_data`
+     and `delete_conversation_with_sync_sources`, typed
+     `Optional[Sequence[str]]` and passed down unchanged. It is a donor
+     list, never a row: the existing `conversation_row` keyword stays
+     `Optional[Mapping]`, keeps its one caller (the lake purge's raw
+     inventory), and the merge path never passes it. When
+     `retired_donor_ids` is not `None`, the helper still reads the live
+     row as upstream does (`get_conversation(...) or {}`, so `{}` when
+     the row is gone) and keeps that mapping for `folder_id` and
+     `record_survivor_deleted`, and it walks the order-preserving union
+     of `retired_donor_ids` followed by the live row's
+     `sync_merged_from`, deduplicated, instead of `sync_merged_from`
+     alone. An empty list is a value, not an absence: it never selects
+     the upstream fallback, and with the row gone the walk is empty. With
+     the row gone, `{}` has no `folder_id`, so the folder count refresh
+     is skipped (the delete that removed the row ran it with the live
+     row, and it is a best-effort derived count, "Inherited best-effort
+     steps"), and `survivor_age_bucket({})` returns `None`, so the
+     survivor metric is not counted twice
+     (`utils/conversations/smart_merge_audit.py:38-47`). When
+     `retired_donor_ids` is `None` (every non-merge caller), the helper
+     behaves exactly as upstream. That includes 8d.1's final transaction, which
      erases the source's stale overlay and keeps the journal entries the
      merge moved to the new conversation. It does not call steps 7 or 8c.
 
@@ -4551,15 +4577,18 @@ collections, and `key` on `lake_upload_candidates`.
 
   - Row present: it checks the `merge_job_id` and
     `transcript_corrections_moved_to` binding, as upstream does, and replays
-    `delete_merged_source`, which runs step 2 again.
+    `delete_merged_source(owner, cid, target, retired_donor_ids=donor_ids)`,
+    which runs step 2 again with the donor list from the custody call's
+    `Retired(donor_ids)`.
   - Row gone: upstream skips the source (`if source is None: continue`,
     117-118), so a failure after the source's row delete was never retried.
-    **Port change:** it runs the same strict tail,
-    `delete_merged_source(owner, cid, target, donors=entry)`, where `entry`
-    is the donor list the custody commit stored, passed through a new
-    keyword of `_delete_conversation_and_related_data` as the
-    `conversation_row` that `delete_conversation_with_sync_sources`
-    already accepts (`merge_conversations.py:929-943`). Then it records the
+    **Port change:** it runs the same strict tail with the same call,
+    `delete_merged_source(owner, cid, target, retired_donor_ids=donor_ids)`,
+    where `donor_ids` is the `list[str]` the custody commit stored in
+    `job['retired_sources'][cid]`. The list travels only as
+    `retired_donor_ids` (step 2), never as `conversation_row`, whose
+    consumer reads `.get('sync_merged_from')` and `.get('folder_id')`
+    from a mapping (`merge_conversations.py:929-975`). Then it records the
     source in the job's `cleanup_settled` and continues. A missing row
     shows only that some delete removed it, not which steps ran first: the
     job's own tail removes it last, but a user's `DELETE` of the source
@@ -4570,7 +4599,8 @@ collections, and `key` on `lake_upload_candidates`.
     works without the row: memory retraction and the action-item query
     key on the conversation id, `photos` is streamed under the id, the
     audio purge works by prefix (`utils/other/storage.py:1245-1269`), the
-    stored donor list replaces the row's `sync_merged_from`, and deleting
+    stored donor list stands in for the absent row's `sync_merged_from`
+    (the union in step 2 with an empty live row), and deleting
     an absent row is a no-op. A rerun after the job's own tail finished
     finds nothing to retract or delete. The tail needs no binding check:
     the id came from the job's own record, and the source's tombstone
@@ -4595,7 +4625,11 @@ collections, and `key` on `lake_upload_candidates`.
   erasure owed with no runner. From the fifth attempt on, `begin_recovery`
   logs `merge_retired_source_tail_owed` with the job id and attempt count,
   and the metric-filter alarm `omi-merge-retired-source-tail-stuck`
-  (Hosting) fires on it. The cap still dead-letters a job whose owed set is
+  (Hosting) fires on it. The uncapped retry assumes the tail's input is
+  well formed, so the tail takes the stored entry only as a typed donor
+  list (`retired_donor_ids`, step 2), and the "Row gone" control and its
+  empty-list variant settle a replay in tests; a tail that fails the same
+  way on every run is what the alarm surfaces. The cap still dead-letters a job whose owed set is
   empty, which leaves only untombstoned sources, each intact. Recovery reaches
   `resume_source_cleanup` through `reconcile` and the in-process dispatcher
   ("Durable finalization"). Before the deletes, the job copies each source's
@@ -4889,7 +4923,8 @@ collections, and `key` on `lake_upload_candidates`.
             `record_deletion(uid, source, merge_custody=(job_id, epoch))`.
             Its transaction reads the job document and checks `owned` at
             the epoch, then reads the source's entry in the job's
-            `retired_sources` map, the source's tombstone
+            `retired_sources` map (source id to the `list[str]` of
+            that source's donor ids), the source's tombstone
             `u/deleted_conversations/{source}`, and the source row's
             `sync_merged_from`. It decides from the entry first and from
             the tombstone second:
@@ -5540,7 +5575,7 @@ adapter and moto S3:
       the target is deleted before `finish`. The job records
       `completed`, and `dispatch_merge_completed` is not sent.
     - Restart after a tombstone, before its tail: A's custody commit
-      returns (tombstone written, `retired_sources=[A]`), and an
+      returns (tombstone written, `retired_sources={A: []}`), and an
       injected stop ends the worker before A's step 2, so no purge,
       retraction or row delete has run. The target is then deleted
       (204, `target_deleted_at` written). The recovery run finds the
@@ -5597,16 +5632,30 @@ adapter and moto S3:
       delete. B is ceded as above with its linked data retained, A and C
       are retired and settled, and the job records `completed` and sends
       `dispatch_merge_completed` once.
-    - Job-owned tombstone control: B's custody commit returns
-      (`retired_sources` lists A and B) and the worker stops before B's
+    - Job-owned tombstone control: B carries one sync donor D
+      (`sync_merged_from=[D]`, D with a row, a photo and `chunks/`
+      objects). B's custody commit returns
+      (`retired_sources={A: [], B: [D]}`) and the worker stops before B's
       step 2. The target is deleted, then
-      `DELETE /v1/conversations/{B}` (non-cascade) runs to the end: its
-      `create` meets `AlreadyExists` and keeps the job's tombstone, and
-      it removes B's row. The recovery run takes B's "Row gone" branch as
-      a replay and runs the full strict tail with the stored donor list:
-      B's memory is retracted, its action item and photo are gone, its
-      reminder cancel is sent, and the S3 stub lists no object under
-      B's prefixes. Then B is in `cleanup_settled`.
+      `DELETE /v1/conversations/{B}` (non-cascade) runs to the end with
+      the S3 stub faulting D's audio purge and the adapter faulting D's
+      row delete: its non-strict donor branch logs both and continues,
+      its `create` meets `AlreadyExists` and keeps the job's tombstone,
+      and it removes B's row, so D's row and objects remain. The
+      recovery run takes B's "Row gone" branch as a replay; a spy on
+      `delete_conversation_with_sync_sources` records
+      `retired_donor_ids=[D]` and `conversation_row=None`, and the run
+      raises no `AttributeError`. It runs the full strict tail: B's
+      memory is retracted, its action item and photo are gone, its
+      reminder cancel is sent, the S3 stub lists no object under B's
+      prefixes, and D's tombstone exists, `GET` on D answers 404 and no
+      object is listed under D's prefixes. Then B is in
+      `cleanup_settled`.
+      Empty-list variant: B has no donor, so the custody commit stores
+      `retired_sources[B]=[]`. The same run passes
+      `retired_donor_ids=[]`, walks no donor, raises nothing, and puts B
+      in `cleanup_settled`, with no donor tombstone or donor delete
+      written.
     - Normal sealed-merge control: no delete. Every source is retired,
       the job records `completed`, `merge_processing_job` is removed from
       the target in `finish`'s commit, and `dispatch_merge_completed` is
@@ -5634,7 +5683,13 @@ adapter and moto S3:
     `retired_sources` marks B settled in its row-gone variant; and a
     "Row gone" replay that runs only `delete_conversation` settles B in
     the job-owned control with B's memory and audio still stored. All
-    three fail.
+    three fail. Two more for the donor list: a replay that passes
+    `job['retired_sources'][B]` as `conversation_row` raises
+    `AttributeError` on `.get('sync_merged_from')` in every run, so B
+    never reaches `cleanup_settled` in the job-owned control or in its
+    empty-list variant; and a row-gone replay that drops the stored list
+    and walks only the absent row's `sync_merged_from` settles B with
+    D's row and objects still stored. Both fail.
   - All-discarded control: two completed discarded sources, run with and
     without `reprocess`, each stopped right after the seal and resumed. The
     target ends `completed` and still `discarded`, the job records
