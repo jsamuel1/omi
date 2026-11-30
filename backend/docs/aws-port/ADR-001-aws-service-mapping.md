@@ -1136,18 +1136,184 @@ The `/v4/listen` contract (`routers/transcribe.py:191`) and Transcribe:
 | Contract item | Current behaviour | Transcribe streaming | Gap |
 | --- | --- | --- | --- |
 | Codec | client sends `opus`, `aac`, `lc3` or `pcm8`/`pcm16` | accepts PCM, FLAC, Ogg-Opus | None. `routers/listen/receiver.py:930-965` already decodes to PCM16 before the STT socket |
-| Sample rate | `sample_rate` query, default 8000 | 8-48 kHz PCM | None |
+| Sample rate | `sample_rate` query, default 8000. The app sends 16000 for every codec (`app/lib/backend/schema/bt_device/bt_device.dart:176-191`) | `MediaSampleRateHertz` 8000-48000, and it must match the audio | None inside that range. Outside it the connect fails (see "Request construction") |
 | Interim results | Soniox path emits finals only | `IsPartial` flag per result | None. Forward only `IsPartial=false` |
-| Speaker labels | `SPEAKER_{idx:02d}` from Soniox | `ShowSpeakerLabel` gives `spk_N` | Map `spk_N` to `SPEAKER_NN` |
-| `language=multi` | Soniox auto language | `IdentifyMultipleLanguages` with `LanguageOptions` | `UNVERIFIED`: whether multi-language ID combines with speaker labels |
+| Speaker labels | `SPEAKER_{idx:02d}` from Soniox | `ShowSpeakerLabel` gives `spk_N` | Map `spk_N` to `SPEAKER_NN`. Sent in every request mode, with a defined fallback (see "Request construction") |
+| Language | A base code (`en`), a tag (`en-AU`, `zh-Hant`, `es-419`) or `multi`. The app sends `multi` whenever the user has not chosen a primary language (`app/lib/services/capture/capture_controller.dart:1810`, `:2522`), so every fresh account sends it. Soniox auto-detects with no language at all | Exactly one of `LanguageCode` (a locale such as `en-AU`; bare `en` is not a valid value), `IdentifyLanguage` or `IdentifyMultipleLanguages`. Both identification modes need `LanguageOptions` with at least two codes and at most one dialect per language. `PreferredLanguage` is accepted only with `IdentifyLanguage`. Multi-language identification accepts only PCM | Transcribe cannot detect a language from an open set. The port builds the request from a locale table and a deployment candidate list (see "Request construction") |
 | Session length | Soniox rotation in `utils/stt/streaming.py` | FAQ says up to 8 h, the quotas page gives no number (`UNVERIFIED`) | Rotate streams the way Soniox rotation does |
 | Custom vocabulary | per-user keywords | needs pre-created vocabulary resources | Cut for MVP |
 | Owner voiceprint | `HOSTED_SPEAKER_EMBEDDING_API_URL` service | none | Cut for MVP (leave the env var unset) |
 
 Sources: [streaming](https://docs.aws.amazon.com/transcribe/latest/dg/streaming.html),
 [StartStreamTranscription](https://docs.aws.amazon.com/transcribe/latest/APIReference/API_streaming_StartStreamTranscription.html),
+[streaming language identification](https://docs.aws.amazon.com/transcribe/latest/dg/lang-id-stream.html),
+[supported languages](https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html),
 [diarization](https://docs.aws.amazon.com/transcribe/latest/dg/diarization.html),
 [partial results](https://docs.aws.amazon.com/transcribe/latest/dg/streaming-partial-results.html).
+
+**Request construction.** `utils/stt/transcribe.py::transcribe_request_params(language, stt_language, profile, multi_lang_enabled, sample_rate) -> dict`
+is a pure function that `TranscribeStreamingSocket` calls before it presigns
+the URL. Its inputs are the session's own values:
+
+- `language`: the request language after `normalize_language`
+  (`routers/listen/runtime.py:609`). It keeps a region tag such as `en-GB`,
+  and `auto` is already `multi` (`utils/transcribe_decisions.py:124-125`).
+- `stt_language`: what `get_stt_service_for_language` returned, a base code
+  or `multi`. `_requested_stt_language` (`utils/stt/streaming.py:936-947`)
+  turns a chosen language into `multi` in multi-language mode.
+- `profile`: the session's `LiveLanguageProfile` (`runtime.py:629`). For
+  `language=multi` its `primary` is empty, because `multi` fails the
+  `[a-z]{2,3}` check in `LiveLanguageProfile.create`
+  (`utils/stt/language_policy.py:100-102`), so `expected` is `()`. For a
+  chosen non-English language in multi-language mode, `expected` is
+  `(primary, 'en')`.
+- `multi_lang_enabled`: `False` in single-language mode and during
+  onboarding (`runtime.py:610-615`).
+
+Every request carries `media-encoding=pcm` (the receiver already decodes
+to PCM16, and multi-language identification takes only PCM),
+`sample-rate=<sample_rate>` and `show-speaker-label=true`. It sends no
+vocabulary, custom language model, redaction or channel identification,
+because language identification cannot be combined with custom language
+models or redaction and the stream is mono: the capture socket never sends
+`channels` (`app/lib/services/sockets/transcription_service.dart:145-147`),
+so it is 1. Only the phone-call client sends `channels=2`
+(`backend/http/api/phone_calls.dart:110`), and phone calls are cut with
+Twilio; restoring them needs `EnableChannelIdentification` with
+`NumberOfChannels=2`, which this design does not cover. A `sample_rate` outside
+8000-48000 raises `ValueError`, so the connect fails as any provider connect
+failure does, with no fallback hop.
+
+*Locale resolution.* `transcribe_locale(code) -> str | None`, using three
+tables kept in `config/stt_provider_policy.py` beside the Soniox and
+Modulate vocabularies, each with its doc URL:
+
+1. `TRANSCRIBE_STREAMING_LOCALES`: the `LanguageCode` valid values of
+   `StartStreamTranscription`. A tag in this set is used as it is
+   (`en-GB` → `en-GB`, `zh-TW` → `zh-TW`). The match is case-insensitive.
+2. `TRANSCRIBE_LOCALE_ALIASES`: tags the app's picker offers that are not
+   Transcribe locales: `zh-Hans` → `zh-CN`, `zh-Hant` → `zh-TW`,
+   `es-419` → `es-MX`, `nl-BE` → `nl-NL` (`app/lib/providers/home_provider.dart:42-116`).
+3. `TRANSCRIBE_DEFAULT_LOCALE`: one locale per base code
+   (`normalized_stt_language`). A base code with a single streaming locale
+   maps to it (`ja` → `ja-JP`, `et` → `et-ET`). A base code with several is
+   pinned: `en` → `en-AU` (the deployment is in Australia), `es` → `es-US`,
+   `fr` → `fr-FR`, `pt` → `pt-BR`, `zh` → `zh-CN`, `ar` → `ar-SA`,
+   `de` → `de-DE`, `fa` → `fa-IR`, `ckb` → `ckb-IQ`, `sw` → `sw-KE`.
+
+A code none of them knows returns `None`. Of the picker's languages only
+Urdu (`ur`) has no streaming locale. Every streaming locale is served in
+`ap-southeast-2`: the languages marked streaming-limited in the supported
+languages table are unavailable only in `af-south-1`, `ap-northeast-1`,
+`ap-southeast-5`, `ap-southeast-7` and `cn-northwest-1`.
+
+*Candidates.* For `multi`, the candidate list is, in order:
+`transcribe_locale(language)` when the request named a language (so a
+chosen tag survives: `_requested_stt_language` turns every language in
+`MODULATE_SUPPORTED_LANGUAGES`, `en` included, into `multi` in
+multi-language mode, and the base-code `profile.expected` would turn
+`en-GB` into `en-AU`), then `profile.expected` resolved through
+`transcribe_locale`, then the deployment list
+`TRANSCRIBE_LANGUAGE_OPTIONS` (comma-separated locales, default `en-AU`).
+Entries that resolve to `None` are dropped, and so is any locale whose base
+language is already in the list, so the list holds at most one dialect per
+language. It is capped at five, the most the API recommends.
+`validate_streaming_stt_env` refuses to start when an entry of
+`TRANSCRIBE_LANGUAGE_OPTIONS` is not in `TRANSCRIBE_STREAMING_LOCALES` or
+two entries share a base language.
+
+*Request per mode:*
+
+| Session | Request language fields |
+| --- | --- |
+| `stt_language` is a code and `transcribe_locale(language)` resolves | `language-code=<locale>` |
+| `stt_language` is a code that does not resolve (`ur`) | built as `multi` below, and `record_fallback(component='stt_selection', from_mode='transcribe_language_code', to_mode='transcribe_language_options', reason='capability_mismatch', outcome='degraded')` |
+| `multi`, one candidate | `language-code=<candidate>` |
+| `multi`, two or more candidates, `multi_lang_enabled` | `identify-multiple-languages=true`, `language-options=<candidates>`. No `preferred-language`, which the API accepts only with `IdentifyLanguage` |
+| `multi`, two or more candidates, single-language mode | `identify-language=true`, `language-options=<candidates>`, `preferred-language=<first candidate>` |
+
+The first run of a fresh account takes the one-candidate row: the app sends `language=multi&sample_rate=16000`,
+`expected` is empty, the default list is `en-AU`, and the request is
+`language-code=en-AU`, `media-encoding=pcm`, `sample-rate=16000`,
+`show-speaker-label=true`. The operator opts into detection by listing a
+second locale, for example `TRANSCRIBE_LANGUAGE_OPTIONS=en-AU,zh-CN`. A
+user who picks English in multi-language mode keeps one fixed locale
+(`en-GB` → `language-code=en-GB`, because the default `en-AU` shares its
+base language). A user who picks a non-English language that
+`_requested_stt_language` turns into `multi` gets identification with that
+language and English (`es` → `es-US,en-AU`). When identification is on, each final `Result` carries
+`LanguageCode`. Its base code is passed to `classify_output` as the
+provider language (`language_policy.py:179-190`), as Soniox's token
+language is today.
+
+*Speaker labels and fallback.* `show-speaker-label=true` is sent in every
+mode. The language identification guide names only custom language models
+and redaction as features it cannot be combined with, and limits a combined
+feature to the languages that support it. The supported-languages table
+lists no per-language diarization limit. Whether the service accepts
+speaker labels with each identification mode is still `UNVERIFIED` until
+the live probe below runs, so the socket defines a fallback that keeps the
+labels and gives up detection. If an identification request is refused
+(HTTP 400 on the WebSocket upgrade, or a first event-stream frame whose
+`:message-type` is `exception` and `:exception-type` is
+`BadRequestException`), the socket reconnects once with
+`language-code=<first candidate>` and `show-speaker-label=true`, replays
+the PCM it sent on the refused stream (it keeps at most the first 10 s until
+the first non-exception frame arrives), and calls
+`record_fallback(component='stt_selection', from_mode='transcribe_language_identification', to_mode='transcribe_language_code', reason='capability_mismatch', outcome='degraded')`.
+A refused `language-code` request is not retried: it fails the connect.
+Every stream that runs therefore has speaker labels, which is what the
+census's `/v4/listen` chain assumes.
+
+Rejected: a built-in second default language for `multi`. Transcribe maps
+speech that matches no option to the closest listed language, so a language
+the user does not speak can only lower accuracy, and nothing in a fresh
+account says which second language is right. Rejected: closing the socket
+for a language with no streaming locale. Capture would stop for a user
+whose picker offered that language. Rejected: dropping speaker labels in
+the identification modes up front. The documented constraints do not
+require it, and speaker assignment (`speaker_auto_assign`, the
+`assign-bulk` route) depends on the labels.
+
+**Tests for request construction** (`tests/unit/test_transcribe_request.py`,
+new):
+
+- First run, pinned exactly: `language='multi'`, the profile from
+  `LiveLanguageProfile.create('multi', multi=True, uid=...)`, the default
+  environment and `sample_rate=16000` give exactly
+  `{language-code: en-AU, media-encoding: pcm, sample-rate: 16000, show-speaker-label: true}`,
+  with no `identify-*`, `language-options` or `preferred-language` key. The
+  same case through the real `TranscribeStreamingSocket` URL builder parses
+  the presigned query and finds the same four values.
+- Locale resolution: `en` → `en-AU`, `en-GB` → `en-GB`, `EN-us` → `en-US`,
+  `zh-Hant` → `zh-TW`, `zh-Hans` → `zh-CN`, `es-419` → `es-MX`,
+  `nl-BE` → `nl-NL`, and every code in the app's bundled picker list
+  resolves except `ur`. `ur` builds the `multi` request and records the
+  fallback once.
+- `language='es'`, `stt_language='multi'`, multi-language mode:
+  `identify-multiple-languages=true`, `language-options=es-US,en-AU`, no
+  `preferred-language`. `language='en-GB'`, `stt_language='multi'`:
+  `language-code=en-GB`.
+- `TRANSCRIBE_LANGUAGE_OPTIONS=en-AU,zh-CN` with `multi`: multi-language
+  mode gives `identify-multiple-languages`; onboarding (single-language
+  mode) gives `identify-language` with `preferred-language=en-AU`.
+- One dialect per language: a profile expecting `en` with options
+  `en-US,de-DE` gives `en-AU,de-DE`. Seven candidates are cut to five.
+- Startup validation rejects `TRANSCRIBE_LANGUAGE_OPTIONS=en-US,en-AU` and
+  `en,de-DE`.
+- `sample_rate` 7999 and 48001 raise; 8000 and 48000 pass.
+- Fallback, against a stub WebSocket server: the stub answers an
+  identification request with a `BadRequestException` frame. The socket's
+  second request is `language-code=<first candidate>` with
+  `show-speaker-label=true`, the held PCM arrives on it byte for byte,
+  `record_fallback` was called once, and a refused `language-code` request
+  is not retried.
+- Live probe (`tests/integration/test_transcribe_live_request.py`, run when
+  `TRANSCRIBE_LIVE_TESTS=1` with AWS credentials, in `ap-southeast-2`):
+  stream a 10 s two-speaker PCM fixture at 16000 Hz in each of the three
+  request shapes with speaker labels. Each stream returns at least one
+  final result whose items carry a `Speaker`, and the identification shapes
+  return a `LanguageCode` per result. A pass removes the `UNVERIFIED` above.
 
 **Transport: raw WebSocket on Python 3.11.** The backend images are pinned to
 Python 3.11 (`backend/Dockerfile:1`, `backend/pusher/Dockerfile:1`).
@@ -1184,7 +1350,7 @@ STT card adds a branch or set entry at each seam below.
 | `PROVIDER_SERVING_SURFACES` (106) | `TRANSCRIBE_PROVIDER: {STREAMING}`. Prerecorded and PTT stay off until phase 2 |
 | `DEFAULT_MODELS_BY_SURFACE` (145) and `canonical_model_config` (385) | Streaming default `('transcribe',)`. `scripts/runtime_env_validation/manifest.py` checks the deployed `STT_SERVICE_MODELS` in `deploy/runtime_env/_base.yaml` against this, so the fork's runtime env file changes in the same card |
 | `provider_for_model_token` (324), `provider_for_service` (390) | Map the `transcribe` token and service to the provider |
-| Language policy in `stt_provider_policy.py` | A `TRANSCRIBE_SUPPORTED_LANGUAGES` set beside `MODULATE_SUPPORTED_LANGUAGES`, from the Transcribe streaming language table |
+| Language policy in `stt_provider_policy.py` | `TRANSCRIBE_STREAMING_LOCALES`, `TRANSCRIBE_LOCALE_ALIASES` and `TRANSCRIBE_DEFAULT_LOCALE` beside `MODULATE_SUPPORTED_LANGUAGES` (see "Request construction"). Selection treats Transcribe as serving every language, as it treats Soniox, because `transcribe_request_params` handles a language with no locale |
 | `config/policy/listen.py` | `service_models` default |
 | `utils/stt/streaming.py` `STTService` (122) | Add `transcribe`, with its model name and circuit-breaker key |
 | `_primary_streaming_service` (313), `get_stt_service_for_language` (962), `connect_stt_socket_with_fallback` (457) | Selection and connect branches. With one provider there is no fallback hop |
@@ -1195,14 +1361,15 @@ STT card adds a branch or set entry at each seam below.
 | Closed provider sets in the resilience, allowance-watch, connect-backoff, stream-close, live-health, live-metrics, provider-stream-end and vendor-guard modules | Add the provider, or the provider is treated as unknown |
 | Pusher image dependencies | `pusher/main.py:30` imports `validate_streaming_stt_env` from the shared `utils/stt/streaming.py` and calls it at startup (55). Once that module imports `utils/stt/transcribe.py`, the pusher image needs `botocore` too. Add it to `backend/pusher/requirements.txt` and regenerate `backend/pusher/pylock.toml`. See "Python dependency closure" |
 | Task IAM role | `transcribe:StartStreamTranscriptionWebSocket` |
-| Tests | `tests/unit/test_stt_provider_policy.py` canonical-config cases, plus new framing and speaker-mapping tests for `transcribe.py` |
+| Tests | `tests/unit/test_stt_provider_policy.py` canonical-config cases, new framing and speaker-mapping tests for `transcribe.py`, and the request-construction tests above, which pin the first-run request |
 
 The repo-wide sweep for the closed sets is `grep -rn SONIOX_PROVIDER backend/`
 and `grep -rn "STTService.soniox" backend/`. Every hit is a place the new
 provider must appear or be deliberately absent.
 
 **Runtime config:** `STT_SERVICE_MODELS=transcribe`, `SONIOX_API_KEY` and
-`MODULATE_API_KEY` unset, `STT_GPU_FLEET_OFF` unset. `validate_streaming_stt_env`
+`MODULATE_API_KEY` unset, `STT_GPU_FLEET_OFF` unset,
+`TRANSCRIBE_LANGUAGE_OPTIONS` unset (the `en-AU` default). `validate_streaming_stt_env`
 also raises when `soniox` is listed without a key, or when `STT_GPU_FLEET_OFF`
 is true without one.
 
@@ -2006,7 +2173,21 @@ The session document `u/chat_sessions/{S}` gains two fields:
 | Field | Meaning |
 | --- | --- |
 | `file_epoch: int`, 0 when absent | Bumped by every delete claim on `S`. A turn keeps the epoch its link ran under, and its attachment message commits only under that same epoch |
-| `file_op`, absent when no delete is in flight | `{op_id, kind, epoch, file_ids, lease_until, destroyed_at}`. `op_id` names the worker that may write the operation's next step. `kind` is `clear_keep` (explicit `DELETE /v2/messages`), `clear_drop` (implicit `DELETE /v2/messages`, `DELETE /v1/messages`) or `delete` (`DELETE /v2/chat-sessions`). `epoch` is the claim's epoch. `file_ids` is the list the claim read. `destroyed_at` is written by the completion transaction of a `clear_keep` |
+| `file_op`, absent when no delete is in flight | `{op_id, record_id, kind, epoch, file_ids, lease_until, destroyed_at}`. `op_id` names the worker that may write the operation's next step, and a takeover replaces it. `record_id` names the operation itself: the claim sets it to the claim's `op_id` and nothing changes it, so it still names the request that claimed after a takeover. `kind` is `clear_keep` (explicit `DELETE /v2/messages`), `clear_drop` (implicit `DELETE /v2/messages`, `DELETE /v1/messages`) or `delete` (`DELETE /v2/chat-sessions`). `epoch` is the claim's epoch. `file_ids` is the list the claim read. `destroyed_at` is written by the completion transaction of a `clear_keep` |
+
+Each claim also creates an **operation record** `u/chat_session_ops/{record_id}`:
+`{session_id, kind, epoch, state, at, expires_at}`. `state` is `claimed`,
+`completed`, `released` or `settled`. Only the operation's own completion
+transaction writes `completed`; only `release` and a recovery that releases
+write `released`; only the operation's own last settle (or the recovery that
+settles it) writes `settled`. The record outlives `S`, so it is the one fact
+that says whether *this* request's delete committed. A request credits
+success only from its own record, never from the state of `S`: a missing
+`S`, or a `destroyed_at` in a `file_op` with another `record_id`, may be
+another request's work. Records are kept for 24 hours (`expires_at`), far
+longer than any request can live behind the ALB idle timeout (see
+"Hosting"), and the retry owner deletes expired ones. A record a request
+cannot find is read as not completed.
 
 The file row `u/files/{f}` gains four fields, written through
 `add_multi_files` (`database/chat.py:701`) by all four upload callers:
@@ -2096,8 +2277,9 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    `chat_history_state.dart:110-111`). If the lease has expired, the route
    calls `recover_chat_session_op(uid, S)` and claims in a new transaction.
    The claim mints a new `op_id` (uuid4), sets `S.file_epoch += 1`, writes
-   `S.file_op = {op_id, kind, epoch: S.file_epoch, file_ids: S.file_ids, lease_until}`,
-   and sets `cleanup_claims[S] = {epoch, at: now}` on every listed row. If the
+   `S.file_op = {op_id, record_id: op_id, kind, epoch: S.file_epoch, file_ids: S.file_ids, lease_until}`,
+   creates the operation record with `state=claimed`, and sets
+   `cleanup_claims[S] = {epoch, at: now}` on every listed row. If the
    transaction fails after the SDK's retries, the route answers 500 and
    nothing has been deleted: no message, session, row or object.
 2. **Destroy, fenced.** `clear_chat` and `delete_chat_session(cascade_messages=True)`
@@ -2105,8 +2287,9 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    at most 200 of the session's messages, checks the fence, deletes them
    with today's `invalidate_sessions` and `chat_context_generation` writes,
    and extends the lease. The batch that finds fewer than 200 messages,
-   none included, is the **completion transaction**, and it also ends the
-   chat's view of its files in the same commit:
+   none included, is the **completion transaction**. It sets the operation
+   record to `completed`, and it also ends the chat's view of its files in
+   the same commit:
    - `clear_keep` removes `file_op.file_ids` from `S.file_ids` (the logical
      detach) and sets `file_op.destroyed_at`;
    - `clear_drop` and `delete` delete `S` itself. The implicit branch's
@@ -2119,17 +2302,34 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    completion transaction commits. From that commit on, `S` lists no cleared
    file, so `search_files_tool` cannot reach one, and the marker any process
    needs to finish the delete is durable in the same write. If a batch fails
-   before completion, the route calls `release(S, op_id)` and answers 500, as
-   today: a fenced transaction removes `S.file_op`, then each listed row's
-   `cleanup_claims[S]` is removed when its epoch is the operation's. `release`
-   reads `S` first. When `S` is gone or `destroyed_at` is set, the completion
-   transaction did commit (a commit whose answer was lost), so `release`
-   settles instead (step 3) and the route answers success. Messages
-   may be partly gone, because the batches commit one by one, but every
-   row, object, link and reference is still there, and `S` still lists its
-   files.
-3. **Settle.** One transaction per batch of listed rows. It requires `S` to
-   be gone, or `S.file_op.op_id == op_id` with `destroyed_at` set. It removes
+   before completion, the route calls `release(S, op_id, record_id)`. Its
+   one transaction reads the operation record and `S`, and the answer
+   depends only on that record and on whether this worker still holds the
+   fence:
+
+   | Record state | Fence (`S.file_op.op_id == op_id`) | `release` does | Route answers |
+   | --- | --- | --- | --- |
+   | `completed` | held, or `S` gone | settles (step 3) as this operation: the completion committed and its answer was lost | success |
+   | `completed` | taken over (`S` exists with another `op_id`) | nothing; the takeover settles it | success |
+   | `settled` | any | nothing | success |
+   | `claimed` | held | removes `S.file_op`, sets the record to `released`, then removes each listed row's `cleanup_claims[S]` whose epoch is the operation's | 500, as today |
+   | `claimed` or `released`, or no record | lost (taken over, or `S` gone) | nothing | 409 `chat_delete_superseded` |
+
+   A lost fence with an unfinished record means a recovery took the
+   operation over and released it, so this request's delete never
+   committed and never will: a takeover only releases or settles, it never
+   runs a destroy batch. What `S` holds now belongs to whatever request
+   claimed after it, so `release` does not read `destroyed_at` or the
+   absence of `S` as evidence. Both app callers treat any non-200 as a
+   failed delete (`messages.dart:115-130`, `chat_history_state.dart:110-111`),
+   so the user sees the failure and the chat list reloads. After a 500,
+   messages may be partly gone, because the batches commit one by one, but
+   every row, object, link and reference is still there, and `S` still
+   lists its files.
+3. **Settle.** One transaction per batch of listed rows. It requires the
+   operation record to be `completed`, and either `S` gone or
+   `S.file_op.op_id == op_id` with `destroyed_at` set; otherwise it raises
+   `StaleChatOperation` and writes nothing. It removes
    `S` from each row's `session_refs`, then reads the session document of
    every remaining entry and evaluates the **live references**: entries whose
    session exists and still lists the file. A stale entry, whose session is
@@ -2137,9 +2337,13 @@ when `S` does not exist, as today, and the route then skips steps 1, 3 and 4.
    no live reference gets `cleanup_pending_at=now`. A row that still has one
    is left for those sessions. In both cases `cleanup_claims[S]` is removed
    when its epoch is the operation's. Another session's entry is left for its
-   own delete. After the last batch, a `clear_keep` runs one fenced
-   transaction that removes `S.file_op`, so the chat accepts attachments
-   again. If settling fails, the route logs it, calls
+   own delete. After the last batch, one transaction sets the record to
+   `settled`, and for a `clear_keep` it is fenced and also removes
+   `S.file_op`, so the chat accepts attachments again. The route reaches
+   settle only after its own completion transaction committed, or after
+   `release` found its own record `completed`. If settling fails, including
+   with `StaleChatOperation` because a takeover now holds the fence, the
+   route logs it, calls
    `record_fallback(component='other', from_mode='chat_file_settle', to_mode='retry_owner', reason='other', outcome='degraded')`
    and still answers success. The clear is complete and durable: the
    messages are gone, `S` lists none of the files, and `destroyed_at` (or the
@@ -2167,17 +2371,22 @@ refused by `S.file_op`. A message naming a file either commits before the
 claim and is destroyed with the chat, or is refused by the epoch.
 
 **Recovery.** `recover_chat_session_op(uid, S)` takes over an operation whose
-worker stopped renewing its lease. One transaction reads `S`. It does nothing
-when there is no `file_op` or its lease is live, so a running worker keeps
-its authority however old its claim is. Otherwise it writes a fresh `op_id`
-and lease (the takeover), which fences the old worker out, and goes on under
-the new id:
+worker stopped renewing its lease. One transaction reads `S` and the
+operation record `S.file_op.record_id`. It does nothing when there is no
+`file_op` or its lease is live, so a running worker keeps its authority
+however old its claim is. Otherwise it writes a fresh `op_id` and lease (the
+takeover), which fences the old worker out. It keeps `record_id`, so it goes
+on with the same operation under the new id, and decides by that record:
 
-- no `destroyed_at`: the destroy step never completed, because a completed
-  `clear_drop` or `delete` has no `S` left to read. Recovery runs `release`,
-  and the files stay attached to `S`;
-- `destroyed_at` set: a `clear_keep` whose messages and logical detach have
-  committed. Recovery runs steps 3 and 4 for `file_op.file_ids`.
+- `claimed`: the destroy step never completed (a completed `clear_drop` or
+  `delete` has no `S` left to read). Recovery runs `release` under the new
+  id, which sets the record to `released`, and the files stay attached to
+  `S`. The stalled worker's own `release` then answers 409
+  `chat_delete_superseded`;
+- `completed`: a `clear_keep` whose messages and logical detach have
+  committed. Recovery runs steps 3 and 4 for `file_op.file_ids`, then sets
+  the record to `settled`. The stalled worker's own `release` then answers
+  success, which is true: its request did complete.
 
 **Retry owner.** `FileChatTool.retry_pending_cleanup(uid, limit=100)`
 handles two kinds of row for the uid:
@@ -2186,8 +2395,10 @@ handles two kinds of row for the uid:
 - rows whose `cleanup_claimed_at` is older than
   `CHAT_FILE_CLAIM_STALE_SECONDS` (600 s). The age only selects candidates;
   it decides nothing. For each entry `(S, epoch)` it reads `S`. When `S` is
-  gone, the destroy completed, and the row gets step 3 for `S`, then step 4
-  if that made it pending. When `S.file_op.epoch == epoch`, it calls
+  gone, some operation's destroy completed. The row gets step 3 for `S`,
+  then step 4 if that made it pending. This acknowledges no request: it only
+  removes a session that can never return from the row's references. When
+  `S.file_op.epoch == epoch`, it calls
   `recover_chat_session_op(uid, S)`, which decides by the lease. When `S`
   has no operation, or one with another epoch, the entry belongs to a
   released operation whose row cleanup failed, and the entry alone is
@@ -2211,6 +2422,7 @@ Entry points:
 | `DELETE /v1/messages` (`routers/chat.py:1683`) | as the implicit `DELETE /v2/messages`. It is mounted with the retained `chat` module, so it gets the same claim |
 | `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim (`delete`) → fenced `delete_chat_session(cascade_messages=True)`, whose completion transaction deletes `S` → settle → delete objects and rows. It deletes no files today. The claim runs while `S` still lists its `file_ids` |
 | A second delete of a chat whose delete is in flight | 409 `chat_delete_in_progress` while the first lease is live; after it expires, recovery, then a new claim |
+| A delete whose worker resumes after a takeover | its fenced writes raise `StaleChatOperation`; `release` answers from its own operation record: success when that record is `completed` or `settled`, 409 `chat_delete_superseded` otherwise, whatever `S` now shows |
 | Account deletion | the `{uid}/` prefix purge |
 
 **Rejected: keep the base order, with file cleanup after `clear_chat`.** A
@@ -2226,6 +2438,11 @@ to delete.
 **Rejected: write a stale turn's message without its attachment.** The
 message would appear in a chat the user had just cleared, referring to an
 attachment it no longer has. Refusing it tells the user what happened.
+**Rejected: read completion from `S` (a missing `S`, or `destroyed_at`).**
+After a takeover `S` may hold a later request's result. A `delete` whose
+worker stalled would read a later explicit clear's `destroyed_at`, or a
+later delete's missing `S`, and answer success for a delete that never ran.
+The operation record is written only by the operation it names.
 **Rejected: let a second delete overwrite the first claim, and treat an old
 claim as abandoned.** The first worker's `release` would then clear the
 second's claim, and a slow but live worker would be overtaken while still
@@ -2290,8 +2507,8 @@ the URL's own expiry is later.
   sit in `S.file_ids` and carry `S` in `session_refs`, `search_files_tool`
   run in `S` (explicit entry) still finds `f`, and no `DeleteObjects` call
   was made. A variant makes the completion transaction raise after it
-  committed: `release` finds the completed state, settles, and the route
-  answers success.
+  committed: `release` finds its own record `completed`, settles, and the
+  route answers success.
 - Explicit clear racing a send, with a file `f` the turn attaches to `S`:
   1. The turn's link commits, then the turn is held before
      `add_turn_message`. The clear runs to the end: claim, destroy, settle,
@@ -2317,14 +2534,46 @@ the URL's own expiry is later.
   2. The first worker is held inside its destroy step and the clock moves
      past `CHAT_FILE_OP_LEASE_SECONDS`. A second delete recovers (release,
      because nothing completed), claims with a new epoch and completes. The
-     first worker resumes: its next destroy batch, its `release` and its
-     settle each raise `StaleChatOperation` and write nothing, so the second's
+     first worker resumes: its next destroy batch raises
+     `StaleChatOperation`, its `release` finds its own record `released`
+     and the fence lost, writes nothing and answers 409
+     `chat_delete_superseded`, and it never reaches settle. The second's
      row claims are never removed, and each object was named in exactly one
      `DeleteObjects` call.
   3. The first worker is held with a claim older than
      `CHAT_FILE_CLAIM_STALE_SECONDS`, but renewing its lease between
      batches. `retry_pending_cleanup` selects its rows, `recover_chat_session_op`
      finds the lease live and does nothing, and the first worker completes.
+  4. **Mixed kinds, latched between the successor's completion and its
+     settle.** Pairs: `DELETE /v2/chat-sessions/{S}` (`delete`) stalled
+     behind an explicit `DELETE /v2/messages?chat_session_id=S`
+     (`clear_keep`) successor, and the reverse, an explicit clear stalled
+     behind a `DELETE /v2/chat-sessions/{S}` successor. `S` lists `f`
+     (only in `S`) and `g` (also in `T`). The first request is held after
+     its claim, the clock passes the lease, and the successor recovers it
+     (its record becomes `released`), claims with epoch 2 and runs its
+     completion transaction. The successor is then held at a latch before
+     its first settle batch, and the first request resumes. Its destroy
+     batch raises `StaleChatOperation`. Its `release` reads its own record
+     (`released`) and answers 409 `chat_delete_superseded`, although the
+     successor's `destroyed_at` is set (delete behind a clear) or `S` is
+     gone (clear behind a delete). Checked at that point, before the
+     successor resumes: the first request's HTTP status is 409;
+     `cleanup_claims[S]` on `f` and `g` is the successor's epoch-2 entry,
+     unchanged; for the clear successor `S` exists, its `file_op.op_id`
+     and `record_id` are the successor's and `destroyed_at` is set, and for
+     the delete successor `S` is gone; the first request's record is still
+     `released`; and no `DeleteObjects` call has been made. The successor
+     then resumes, settles, deletes `f`'s objects in one call, keeps `g`,
+     and answers 200.
+  5. **Own completion, answer lost, then takeover.** An explicit clear's
+     completion transaction commits and then raises in the worker, which
+     is held past the lease. `retry_pending_cleanup` recovers it (record
+     `completed`), settles it and sets the record to `settled`. The worker
+     resumes, its `release` finds its own record `settled` and answers 200,
+     and `f`'s keys appear in exactly one `DeleteObjects` call. The same
+     with a cascade entry and no takeover: `S` is gone, `release` finds its
+     own record `completed`, settles, and answers 200.
 - Shared file, per entry: two turns link file `f`, one into `S` and one into
   `T`. Deleting `S` leaves `f`'s row and objects, with
   `session_refs == ['T']`, no claim and no pending marker, and an answer in
@@ -2772,6 +3021,10 @@ same gap. None is on the MVP path in `in_process` mode:
   `_run_routed_chat_stream` (`agentic.py:1779-1789`, 1394-1395) instead of
   `_run_openai_agent_stream`. Both runners bind through
   `request_options.bind_chat_tools`.
+- `TRANSCRIBE_LANGUAGE_OPTIONS` unset, so `multi` sessions with no other
+  candidate use `language-code=en-AU`. Listing a second locale turns on
+  language identification (see "STT: Amazon Transcribe streaming", Request
+  construction).
 - `COGNITO_USER_POOL_ID=ap-southeast-4_jA7oAYYrp` and
   `COGNITO_REGION=ap-southeast-4` for the user lookup adapter.
 - `REDIS_DB_TLS=true`, `REDIS_DB_HOST` set to the `omi-valkey` primary
@@ -2985,8 +3238,9 @@ and that no "Upload stalled" row is raised after the silence threshold.
   ordering rules become adapter tests, not database guarantees.
 - **Watch.** In-process finalization keeps each wake in the task that admitted
   it. Revisit SQS when the backend runs more than one task. Recovery latency
-  after a restart is up to 6 minutes, or 26 for a job killed mid-run. Transcribe
-  multi-language with diarization. The cross-region `AdminGetUser` call. The
+  after a restart is up to 6 minutes, or 26 for a job killed mid-run. Speaker
+  labels with Transcribe language identification, until the live probe passes;
+  the fixed-locale fallback keeps labels and gives up detection. The cross-region `AdminGetUser` call. The
   `omi://` scheme collision. Fargate memory headroom with two containers. Any
   new Redis constructor that bypasses `redis_tls_kwargs` (the guard test
   catches it) and any new storage helper that returns a bare object URL.

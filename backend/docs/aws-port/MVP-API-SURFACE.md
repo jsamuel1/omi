@@ -326,7 +326,18 @@ serves only the firmware manifest.
 `client_conversation_id`, `conversation_role`, `speaker_auto_assign`,
 `vad_gate`, `local_preview`, and others listed at `routers/transcribe.py:192-214`.
 The client sends binary audio frames and pings every 20 s. The server sends
-JSON segment and event messages.
+JSON segment and event messages. What the Flutter capture socket actually
+sends (`services/sockets/transcription_service.dart:145-180`): `language` is
+`multi` whenever the user has not chosen a primary language
+(`services/capture/capture_controller.dart:1810`, `:2522`), otherwise the
+picker's code (`en`, `en-AU`, `zh-Hant`, `es-419`, …); `sample_rate` is
+16000 for every codec (`backend/schema/bt_device/bt_device.dart:176-191`);
+`channels` is not sent, so it is 1; `onboarding=enabled` forces
+single-language mode. ADR-001 "STT: Amazon Transcribe streaming", Request
+construction, maps each of these to a valid Transcribe request. A fresh
+account's first socket (`language=multi&sample_rate=16000`) becomes
+`language-code=en-AU`, `media-encoding=pcm`, `sample-rate=16000`,
+`show-speaker-label=true`.
 
 **`/v4/listen` dependency chain:**
 
@@ -340,7 +351,15 @@ JSON segment and event messages.
 4. **STT.** `utils/stt/streaming.py` picks a provider from `STT_SERVICE_MODELS`.
    Today that is Modulate then Soniox. After the port it is Amazon Transcribe
    streaming through `TranscribeStreamingSocket`, forwarding finals only, with
-   speakers mapped to `SPEAKER_NN`. Provider routing reads the fleet health
+   speakers mapped to `SPEAKER_NN`. `transcribe_request_params` turns the
+   session language into one fixed locale (from the request's tag, an alias,
+   or a per-language default such as `en` → `en-AU`), or, for `multi` with two
+   or more candidates from the language profile and
+   `TRANSCRIBE_LANGUAGE_OPTIONS` (default `en-AU`), into
+   `IdentifyMultipleLanguages` (or `IdentifyLanguage` in single-language
+   mode) with `LanguageOptions`. Speaker labels are on in every mode; if
+   Transcribe refuses an identification request, the socket reconnects once
+   with the first candidate as a fixed locale and keeps the labels. Provider routing reads the fleet health
    snapshot that `utils/stt/live_health.py` keeps in Valkey (refreshed by the
    `main.py:242` background task). Demand presence (`utils/stt/demand_presence.py`)
    and paid-spillover admission (`utils/stt/paid_admission.py`) use Valkey when
@@ -461,10 +480,10 @@ is cut and becomes a no-op.
 | --- | --- | --- | --- | --- |
 | `POST /v2/messages?app_id&chat_session_id` (streaming) | `backend/http/api/messages.dart:258` `sendMessageStreamServer`, called from `providers/message_provider.dart:995` | `routers/chat.py:250`, then `utils/chat_turn.py::run_chat_turn` (829), then `utils/retrieval/graph.py::execute_chat_stream` (227) | See the chain below | in |
 | `GET /v2/messages?chat_session_id&offset&limit` | `backend/http/api/chat_sessions.dart:87` `messages`, called from `providers/chat_history_state.dart:80,130,254`. Legacy loader `messages.dart:80` `getMessagesServer`, called from `chat_history_state.dart:270` | `routers/chat.py:371` | `u/messages`, filtered by `chat_session_id` | in |
-| `DELETE /v2/messages?app_id&chat_session_id` | `messages.dart:115` `clearChatServer`, called from `chat_history_state.dart:312` | `routers/chat.py:322` | `u/messages` (batch delete, `clear_chat` at 342), `u/chat_sessions/{id}`, `u/files`. Today `FileChatTool.cleanup` (346-353) runs after `clear_chat` and deletes every row the session lists, including a file another chat also links. After the port: retry earlier claims, then claim `S` (a new `S.file_op` and `S.file_epoch`, plus `cleanup_claims[S]` on the listed rows) before any message is deleted, so a claim failure answers 500 with nothing deleted, and a second delete of the same chat in flight answers 409. The fenced `clear_chat` batches then delete the messages. Their last batch commits, in the same write, the end of the chat's view of its files: the explicit branch removes the ids from `S.file_ids` and records `destroyed_at` (`S` is kept), and the implicit branch deletes `S`. The route answers success only after that commit, so a cleared chat never still lists, or lets `search_files_tool` read, its old files. A settle step then removes `S` from each row's `session_refs`. Only a row with no live reference left becomes pending (`cleanup_pending_at`), and only pending rows reach S3 `DeleteObjects` on `BUCKET_CHAT_FILES` (attachment, filmstrip, thumbnail) and row deletion. A file still linked by another chat is kept. A settle that fails is finished by the retry owner from the durable marker; a row whose objects failed to delete stays pending for the next retry. A turn that linked a file before the claim cannot write its message afterwards: the epoch fence refuses it (ADR-001, "Private chat thumbnails", Deletion) | in |
+| `DELETE /v2/messages?app_id&chat_session_id` | `messages.dart:115` `clearChatServer`, called from `chat_history_state.dart:312` | `routers/chat.py:322` | `u/messages` (batch delete, `clear_chat` at 342), `u/chat_sessions/{id}`, `u/files`. Today `FileChatTool.cleanup` (346-353) runs after `clear_chat` and deletes every row the session lists, including a file another chat also links. After the port: retry earlier claims, then claim `S` (a new `S.file_op` and `S.file_epoch`, an operation record `u/chat_session_ops/{record_id}`, plus `cleanup_claims[S]` on the listed rows) before any message is deleted, so a claim failure answers 500 with nothing deleted, and a second delete of the same chat in flight answers 409. The fenced `clear_chat` batches then delete the messages. Their last batch commits, in the same write, the operation record's `completed` state and the end of the chat's view of its files: the explicit branch removes the ids from `S.file_ids` and records `destroyed_at` (`S` is kept), and the implicit branch deletes `S`. The route answers success only after that commit, or, when the commit's answer was lost, after reading its own record as `completed` or `settled`; a worker whose operation was taken over and released answers 409 `chat_delete_superseded`, whatever a later request left in `S`, so a cleared chat never still lists, or lets `search_files_tool` read, its old files. A settle step then removes `S` from each row's `session_refs`. Only a row with no live reference left becomes pending (`cleanup_pending_at`), and only pending rows reach S3 `DeleteObjects` on `BUCKET_CHAT_FILES` (attachment, filmstrip, thumbnail) and row deletion. A file still linked by another chat is kept. A settle that fails is finished by the retry owner from the durable marker; a row whose objects failed to delete stays pending for the next retry. A turn that linked a file before the claim cannot write its message afterwards: the epoch fence refuses it (ADR-001, "Private chat thumbnails", Deletion) | in |
 | `POST /v2/initial-message?app_id` | `messages.dart:322` `getInitialAppMessage`, called from `message_provider.dart:1191` and `pages/chat/page.dart:888` | `routers/chat.py:361`, then `utils/chat.py::initial_message_util` (70) | `u/chat_sessions`, `u/messages`, `users/{uid}` (language). LLM `chat_responses` (`utils/llm/chat.py`) | in |
 | `POST /v2/chat-sessions` | `chat_sessions.dart:70` `create`, called from `chat_history_state.dart:153` | `routers/chat_sessions.py:130` | `u/chat_sessions` | in |
-| `DELETE /v2/chat-sessions/{session_id}` | `chat_sessions.dart:80` `delete`, called from `chat_history_state.dart:110` | `routers/chat_sessions.py:172` | `u/chat_sessions/{id}`, `u/messages` with that session id, `u/files`. Today it leaves the session's `u/files` rows and objects behind. After the port: retry earlier claims, claim `S` before `delete_chat_session(cascade_messages=True)`, whose fenced batches delete the messages and whose last batch deletes `S` in the same commit. Then settle and delete only rows with no live reference left, from S3 `BUCKET_CHAT_FILES` and `u/files`, as `DELETE /v2/messages` does. A file another chat still links is kept, and a second delete in flight answers 409 (ADR-001, "Private chat thumbnails", Deletion) | in |
+| `DELETE /v2/chat-sessions/{session_id}` | `chat_sessions.dart:80` `delete`, called from `chat_history_state.dart:110` | `routers/chat_sessions.py:172` | `u/chat_sessions/{id}`, `u/messages` with that session id, `u/files`. Today it leaves the session's `u/files` rows and objects behind. After the port: retry earlier claims, claim `S` before `delete_chat_session(cascade_messages=True)`, whose fenced batches delete the messages and whose last batch deletes `S` and marks the operation record `completed` in the same commit. Success is answered only from that commit or from this request's own record; a missing `S` or another request's `destroyed_at` is not evidence, and a worker taken over and released answers 409 `chat_delete_superseded`. Then settle and delete only rows with no live reference left, from S3 `BUCKET_CHAT_FILES` and `u/files`, as `DELETE /v2/messages` does. A file another chat still links is kept, and a second delete in flight answers 409 (ADR-001, "Private chat thumbnails", Deletion) | in |
 | `POST /v2/chat/generate-title` | `chat_sessions.dart:91` `title`, called from `chat_history_state.dart:172` | `routers/chat_sessions.py:345` | LLM via `get_llm`, writes `u/chat_sessions/{id}` (`title`), `u/llm_usage` | in |
 | `POST /v2/files` | `messages.dart:373`, via `providers/message_provider.dart:575` `uploadFiles` from the chat attachment control | `routers/chat.py:1518` | See the upload chain below | in |
 | `POST /v2/files/video` | `messages.dart:396`, same caller for video attachments | `routers/chat_video.py:57` | See the upload chain below | in |
