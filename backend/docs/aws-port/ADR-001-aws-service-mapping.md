@@ -1299,6 +1299,7 @@ model, provider = _get_model_config(feature)
 ...  # existing anthropic / perplexity guards
 if provider == 'bedrock':
     _require_client_budget(feature, uid=uid, provider='bedrock', allow_byok=False)
+    # Either value may be None; the factory normalises it (see "Retry and timeout options").
     result = get_or_create_bedrock_llm(
         model, streaming, {'request_timeout': request_timeout, 'max_retries': max_retries}
     )
@@ -1306,11 +1307,11 @@ if provider == 'bedrock':
 ```
 
 - `get_or_create_bedrock_llm` lives in `utils/llm/providers.py` beside
-  `get_or_create_openai_compatible_llm` (101). It caches a `ChatBedrockConverse`
-  per (model id, streaming, timeout, retries), with
-  `region_name='ap-southeast-2'` and a `botocore.config.Config` whose
-  `read_timeout` is the feature deadline and whose `retries` is
-  `{'max_attempts': max_retries + 1, 'mode': 'standard'}`.
+  `get_or_create_openai_compatible_llm` (101). It normalises its options
+  first ("Retry and timeout options" below), then caches a
+  `ChatBedrockConverse` per (model id, streaming, normalised timeout,
+  normalised retry count), with `region_name='ap-southeast-2'` and a
+  `botocore.config.Config(read_timeout=timeout, retries={'total_max_attempts': retries + 1, 'mode': 'standard'})`.
 - Only the `aws` profile maps a feature to `bedrock`. Every upstream profile
   keeps its `(model, provider)` pairs, so upstream dispatch, the BYOK branch
   and the gateway invariant are byte-for-byte unchanged when `MODEL_QOS` is
@@ -1341,6 +1342,86 @@ still need an adapter there. At one user there is no spend ledger to protect.
 `get_default_client` (`providers.py:254`), which knows only Gemini and the
 OpenAI-compatible providers, and it weakens the upstream rule that no unset
 flag can send paid traffic direct.
+
+#### Retry and timeout options
+
+`get_llm` takes `max_retries: int | None = None` and
+`request_timeout: float | None = None` (`clients.py:762-771`). `None` means
+the caller left the choice to the client, and `0` means no retry. Both
+reach the dispatch above unchanged: most callers omit `max_retries`,
+including both chat runners (`shaped_chat.py:43`, `agentic.py:1229`) and
+conversation notes (`conversation_processing.py:532`), and
+`feature_request_timeout` returns `None` for every feature outside
+`_FOREGROUND_TIMEOUT_FEATURES` (`model_config.py:371-380`). The upstream
+factories each define what `None` means:
+`get_or_create_openai_compatible_llm` uses `options.get('max_retries', 1)`
+and `options.get('request_timeout', 120)` (`providers.py:132-133`), and the
+gateway factory uses `0` and `gateway_transport_timeout()` (165-166), because
+the gateway behind it retries the provider itself. Neither computes with a
+`None`.
+
+Botocore counts differently from the OpenAI SDK. `max_retries=n` in
+`ChatOpenAI` means n retries after the first request. In a `Config` object,
+`retries.max_attempts` also counts retries only, while `total_max_attempts`
+counts the first request too. In `AWS_MAX_ATTEMPTS` and the shared config
+file, by contrast, `max_attempts` counts the first request. A `Config` passed
+to the client overrides the shared config file
+([boto3 retries](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/retries.html#available-configuration-options)).
+
+**Decision.** `providers.py::_bedrock_client_options(options) -> tuple[float, int]`
+normalises the options once, before the cache key and the `Config`:
+
+| Caller passes | Normalised | `Config` |
+| --- | --- | --- |
+| `max_retries` omitted or `None` | 1 retry. Bedrock has no gateway behind it, so the client is the only retry layer, and 1 matches the direct-provider default (`providers.py:133`) | `retries={'total_max_attempts': 2, 'mode': 'standard'}` |
+| `max_retries=0` | 0 retries | `retries={'total_max_attempts': 1, 'mode': 'standard'}`: one request, no retry |
+| `max_retries=n`, n > 0 | n retries | `retries={'total_max_attempts': n + 1, 'mode': 'standard'}` |
+| `max_retries < 0` or not an `int` (`bool` included) | none | `ValueError` before any client is built |
+| `request_timeout` omitted or `None` | 120 s, the direct-provider default (`providers.py:132`) | `read_timeout=120` |
+| `request_timeout=t`, t > 0 | t | `read_timeout=t` |
+| `request_timeout <= 0` | none | `ValueError` |
+
+The test is `is None`, never truthiness, so `0` is never read as "omitted".
+The key is always `total_max_attempts` and never `max_attempts`, so no path
+adds 1 to a retry count that is already exclusive of the first request.
+`read_timeout` bounds each socket read, not the whole call. A non-streaming
+`converse` returns its body in one read after generation, so it behaves as
+the generation deadline. A `converse_stream` call is bounded per event.
+Botocore retries only the initial request, before the first event, so a
+retried stream never repeats text the caller has already seen.
+
+The explicit callers on retained paths, with what they get:
+
+| Caller | Passes | Total attempts |
+| --- | --- | --- |
+| `shaped_chat.py:43`, `agentic.py:1229` (`chat_agent`), `conversation_processing.py:532` (`conv_structure`, which passes a timeout but no retry count), and every other `get_llm(feature)` without `max_retries` | omitted | 2 |
+| `get_flex_llm` ("Flex lanes", `memory_l2_flex`) | `0` | 1 |
+| `invoke_chat_structured_gateway` under `aws` (workstream association) | `0` | 1 |
+| `translation_core/providers.py:103` (`translation`) | `0` | 1 |
+| `episodes/incremental.py:328` (`episode_incremental`) | `0` | 1 |
+| `memory/canonical_consolidation.py:692` (`memory_l2`) | `0` | 1 |
+| `episodes/composer.py:695` (`episode_composer`) | `1` | 2 |
+
+**Other Bedrock clients, same rule.** `_AnthropicClientProxy`
+(`clients.py:287`) builds `AsyncAnthropic(timeout=120.0, max_retries=1)`
+today. Its Bedrock default becomes
+`AsyncAnthropicBedrock(aws_region='ap-southeast-2', timeout=120.0, max_retries=1)`.
+The Anthropic SDK counts `max_retries` as retries only, as the OpenAI SDK
+does, so the value carries over unchanged, and it is passed explicitly so the
+SDK default of 2 never applies. `BedrockEmbeddings` makes no call while the
+index is cut (see "Embeddings"). When the index is restored it takes the
+same `_bedrock_client_options` output through its `config`. The chat-file
+answer path uses the `get_llm` model, so it follows the table above.
+
+**Rejected: pass `max_retries` straight through as `max_attempts`.** This
+would be correct for explicit values, but the omitted case still needs a
+rule. Having two spellings would also let a later edit add the `+ 1` back.
+One normalised count with `total_max_attempts` leaves one formula to check.
+
+**Rejected: let `None` mean botocore's default.** Standard mode defaults to
+three total attempts, and legacy mode, which `AWS_RETRY_MODE` can select,
+defaults to five. A chat turn's latency would then depend on the host
+configuration.
 
 #### Direct gateway callsites
 
@@ -1428,7 +1509,7 @@ as `notes_effort.py:10` already does, and branches on
 | `utils/llm/prompt_cache.py:139` `with_cache_write_opt_out`, from `utils/llm/chat.py:1235` and `:1342` (metadata extraction in chat) | `extra_body={'prompt_cache_options': ...}`, unless BYOK | `bind_openai_cache`. Today it binds for every managed model |
 | `utils/llm/prompt_cache.py:155` `bind_explicit_cache`, from `proactive_notification.py:452` | `extra_body`, `prompt_cache_key` | `bind_openai_cache` |
 | `utils/llm/clients.py:938-948`, `:976` | `prompt_cache_key`, `extra_body` | Skipped by the early `bedrock` return, and keyed on OpenAI model names |
-| `utils/translation_core/providers.py:102-108` `LunaTranslationProvider.translate` (`viewed_v1` policy) | `model_copy(update={'max_tokens': ..., 'max_output_tokens': ...})`, after `get_model('translation') != self.model_name` (98), where `model_name = LUNA_MODEL` (82) | The identity check compares against `get_model('translation')` resolved at construction, so a Bedrock model is not rejected as `config_incomplete`. The update sets only `max_tokens`, a declared `ChatBedrockConverse` field |
+| `utils/translation_core/providers.py:102-108` `LunaTranslationProvider.translate` (`viewed_v1` policy) | `model_copy(update={'max_tokens': ..., 'max_output_tokens': ...})`, after `get_model('translation') != self.model_name` (98), where `model_name = LUNA_MODEL` (82) | The port changes the identity check to compare against `get_model('translation')` resolved at construction instead of the `LUNA_MODEL` constant, so a Bedrock model is not rejected as `config_incomplete`. Under `aws` the update sets only `max_tokens`, a declared `ChatBedrockConverse` field. The call keeps `max_retries=0`, one attempt ("Retry and timeout options") |
 | `utils/episodes/composer.py:697` | `tools` only | Unchanged. `tools` is a `_converse_params` key, and `_format_tools` (3824) converts OpenAI tool dicts |
 | `utils/memory_ingestion/adapters/production_like_model.py:788` | `temperature` | Unchanged. `temperature` is accepted |
 
@@ -1461,6 +1542,33 @@ kwarg breaks the test.
   `MODEL_QOS` unset asserts the managed branch still calls
   `get_or_create_omi_gateway_llm` (upstream unchanged). A third sets a BYOK
   OpenAI key under `aws` and asserts the request still reaches Bedrock.
+- `tests/unit/test_bedrock_client_options.py` checks the real `Config`, not a
+  call count on an injected client. The fake client bypasses `Config`, so
+  these cases build the client through `get_or_create_bedrock_llm` with no
+  `client=`, with static dummy credentials in the environment, and read
+  `llm.client.meta.config`. Parametrized over
+  `get_llm('chat_agent', streaming=True)` (omitted),
+  `get_llm('conv_structure', request_timeout=CONVERSATION_STRUCTURE_TIMEOUT_SECONDS)`
+  (omitted retries), `get_flex_llm('memory_l2_flex', request_timeout=12)`,
+  `get_llm('translation', max_retries=0)` and
+  `get_llm('episode_composer', max_retries=1)`, it asserts
+  `config.retries == {'total_max_attempts': 2 | 1 | 1 | 1 | 2, 'mode': 'standard'}`,
+  that `'max_attempts'` is absent from it, and that `config.read_timeout` is 120
+  for an omitted timeout and equal to the passed value otherwise. Separate
+  cases: `max_retries=-1`, `max_retries=True` and `request_timeout=0` raise
+  `ValueError`, and omitted and explicit `max_retries=1` return the same
+  cached instance.
+- The same file counts attempts on the wire. It registers a
+  `before-send.bedrock-runtime.Converse` handler on the real client's event
+  system that returns a 429 `ThrottlingException` `AWSResponse`, with the
+  standard-mode backoff patched to zero, and runs one `invoke` per case. It
+  asserts exactly 1 send for `max_retries=0`, 2 for omitted, and 3 for
+  `max_retries=2`. The handler sits below the retry handler, so this measures
+  botocore's own counting. With `AWS_MAX_ATTEMPTS=10` and
+  `AWS_RETRY_MODE=legacy` set in the test environment, the counts do not
+  change.
+- `_AnthropicClientProxy` under `aws` builds `AsyncAnthropicBedrock` with
+  `max_retries == 1` and `timeout == 120.0`.
 - Agent loop, for both `_run_openai_agent_stream` and `run_shaped_chat_stream`:
   the fake's first `converse_stream` emits a `toolUse` start, two
   `toolUse` input deltas and `stopReason=tool_use`. The test asserts the
@@ -1844,69 +1952,173 @@ changes. The header is attached only when the URL's origin equals
 an error it resolves the header once more (the token may have expired since
 the first build) and retries once, then shows the fallback tile.
 
-**Deletion.** Today a failed provider delete is logged and its row deleted
-anyway (`utils/other/chat_file.py:628-636`), which orphans the object. Keeping
-the failed row alone does not make a retry possible, because cleanup finds
-rows only through the session's `file_ids` (624-627), and both cascade routes
-delete that session right after cleanup: `DELETE /v2/chat-sessions/{session_id}`
-through `delete_chat_session(cascade_messages=True)` (`database/chat.py:892-910`),
-and the implicit-session branch of `DELETE /v2/messages` through
-`delete_chat_session` (`routers/chat.py:356-357`). The legacy
-`DELETE /v1/messages` (`routers/chat.py:1683-1717`, still mounted, not called
-by the app) does the same at 1714-1715. Once the session is gone,
-nothing points at the surviving rows.
+**Deletion.** Four facts about the base constrain the design:
 
-**Decision: the file row is the retry pointer.** Cleanup marks a session's
-rows as pending before it touches S3, so the rows stay discoverable after the
-session is deleted:
+- A failed provider delete is logged and its row deleted anyway
+  (`utils/other/chat_file.py:628-636`), which orphans the object.
+- Cleanup finds rows only through the session's `file_ids` (624-627), and
+  every cascade route deletes that session right after cleanup:
+  `DELETE /v2/chat-sessions/{session_id}` through
+  `delete_chat_session(cascade_messages=True)` (`database/chat.py:892-910`),
+  the implicit-session branch of `DELETE /v2/messages`
+  (`routers/chat.py:356-357`), and the legacy `DELETE /v1/messages`
+  (`routers/chat.py:1683-1717`, still mounted, not called by the app) at
+  1714-1715.
+- Both messages routes delete messages before cleanup runs: `clear_chat`
+  (`routers/chat.py:342-344`, `:1700-1702`) commits the deletes in batches of
+  450 (`database/chat.py:648-684`). Nothing written after that point can
+  keep the messages.
+- A file row belongs to the uid, not to a session. `FileChat`
+  (`models/chat.py:381`) has no session field. A chat turn links its
+  `file_ids` into the resolved session with an `ArrayUnion`
+  (`utils/chat_turn.py:345-348` through `add_files_to_chat_session`,
+  `database/chat.py:943-947`), and so does the channel adapter
+  (`utils/messaging/adapters/media.py:409-411`). Nothing checks other
+  sessions, so one file can be listed by two sessions of the same uid, and a
+  link can land while a cleanup runs. Today `DELETE /v2/messages` therefore
+  deletes a file that another chat still shows. `DELETE /v2/chat-sessions`
+  deletes no files at all.
 
-1. **Claim.** `FileChatTool.cleanup` reads the rows for the session's
-   `file_ids` (raw dicts, no model validation, as `_openai_file_ids` (94)
-   does) and writes `cleanup_pending_at=<now>` on each in one batch. If that
-   write fails, cleanup raises and the route answers 500 before any message,
-   session or object is deleted, so the client's next delete starts over.
-2. **Delete objects.** One S3 `DeleteObjects` call per 1,000 keys, each
-   naming the attachment key, `video.strip_file_id` and `thumbnail_key`, all
-   under `{uid}/`. A key outside `{uid}/` is skipped and its row kept, so a
-   corrupt row cannot delete another user's object.
-3. **Delete rows.** Delete only the rows whose every key came back in
-   `Deleted`, or as `NoSuchKey`. A row with a key in `Errors`, or a whole call
-   that raised, keeps its row and its `cleanup_pending_at`. Cleanup returns
-   the count of kept rows and logs it. It does not raise for a partial S3
-   failure.
-4. **Cascade.** The route then deletes the messages and the session as
-   today. The kept rows no longer need the session to be found.
+**Decision: the file row records who links it, and a claim is written before
+anything is destroyed.** `FileChat` gains four fields, written through
+`add_multi_files` (`database/chat.py:701`) by all four upload callers:
 
-**Retry owner.** `FileChatTool.retry_pending_cleanup(uid, limit=100)` selects
-the uid's rows with `cleanup_pending_at` set and runs steps 2 and 3 on them.
-It touches only rows that a cleanup claimed, never another session's
-attachments. Both cascade routes call it first, best effort (an error is
-logged and the route continues), so the next chat clear or session delete
-retries earlier failures. Account deletion removes everything left through the
-`{uid}/` prefix purge above.
+| Field | Meaning |
+| --- | --- |
+| `session_refs: list[str]`, `[]` at upload | The sessions that linked this file. It is an index. A reference counts only when the session also exists and lists the file in its `file_ids`, checked inside the transaction that uses it. That check is the **live-reference** rule below |
+| `cleanup_claims: dict[str, datetime]`, `{}` by default | One entry per session whose delete is in flight, keyed by session id, valued by the claim time. It is the retry pointer written before the destructive step. Two chats that share the file and are deleted together each hold their own entry. It does not block links |
+| `cleanup_claimed_at`, absent when `cleanup_claims` is empty | The oldest entry's time. Every transaction that changes `cleanup_claims` rewrites it, so the retry owner selects stale claims with one range query |
+| `cleanup_pending_at`, absent by default | No live reference is left, and the row is waiting only for S3. It blocks links |
+
+The claim also stamps the session itself: `u/chat_sessions/{S}.cleanup_claimed_at`.
+A link into a session whose stamp is younger than
+`CHAT_FILE_CLAIM_STALE_SECONDS` is refused, so no file can join `S` after
+its rows were listed. An older stamp is left by a process that died, and it
+is ignored. The next claim overwrites it.
+
+After upload, every write to these fields, and every link, runs in one
+`@firestore.transactional` function that reads the file rows and sessions
+it decides on. Concurrent writers therefore conflict on a shared document
+and one retries, under Firestore's optimistic transactions or the adapter's
+`SERIALIZABLE` transactions (see "Document store"). No step decides from a
+snapshot taken outside its own transaction.
+
+**Link.** `chat_db.link_files_to_chat_session(uid, session_id, file_ids) -> list[str]`
+replaces `add_files_to_chat_session`, and both callers move to it
+(`chat_turn.py:348`, and `media.py:411`, which is cut with `messaging` but
+calls the same function). It runs one transaction. It reads the session and
+returns `[]` when the session is gone, which keeps the `NotFound` tolerance of
+`_update_chat_session_if_exists` (914-934), or when its `cleanup_claimed_at`
+is fresh. It then reads each row. A row
+that is missing, has `cleanup_pending_at`, or has no `session_refs` field is
+not linked. Every other row gets `session_id` added to `session_refs`, and its
+id is added to the session's `file_ids` in the same commit. The function
+returns the ids it linked. `run_chat_turn` sets
+`message.files_id = [i for i in new_file_ids if i in linked]`, reads
+`message.files` for those ids, and calls `chat_session.add_file_ids(linked)`.
+A file it could not link is answered as a missing row is today: the turn
+continues without it. No row without `session_refs` exists in the new store,
+so that rule only keeps a malformed row out of any session.
+
+**Delete order.** Every entry uses the same five steps.
+`FileChatTool(uid, S)` raises `ValueError` when `S` does not exist, as today,
+and the route then skips steps 1, 3 and 4.
+
+0. **Retry.** `FileChatTool.retry_pending_cleanup(uid)`, best effort (below).
+1. **Claim**, before anything is destroyed. One transaction reads `S` and
+   each row it lists, sets `cleanup_claims[S] = now` on every listed row, and
+   sets `S.cleanup_claimed_at = now`. A retried request for the same `S`
+   overwrites its own entries. The claim returns the listed ids. If the
+   transaction fails after the SDK's retries, the route answers 500 and
+   nothing has been deleted: no message, session, row or object.
+2. **Destroy.** The route's existing step: `clear_chat`, plus
+   `delete_chat_session` on the implicit branch, or
+   `delete_chat_session(cascade_messages=True)`. If it fails, the route
+   calls `release(S)` (one transaction that removes `cleanup_claims[S]` from
+   the listed rows and `cleanup_claimed_at` from `S`, best effort) and answers 500, as today. Messages may
+   be partly gone, because the batches commit one by one. Every row, object,
+   session link and reference is still there.
+3. **Commit.** One transaction per batch of listed rows. It removes `S` from
+   each row's `session_refs`, then reads the session document of every
+   remaining entry and evaluates the **live references**: entries whose
+   session exists and still lists the file. A stale
+   entry, whose session is gone or no longer lists the file, is removed in
+   the same write. A row with no live reference gets `cleanup_pending_at=now`.
+   A row that still has one is left for those sessions. In both cases
+   `cleanup_claims[S]` is removed. Another session's entry is left for its
+   own delete. On the explicit `DELETE /v2/messages` branch, which keeps
+   `S`, the same commit removes the listed ids from `S.file_ids`, so the
+   emptied chat no longer counts as a reference, and removes
+   `S.cleanup_claimed_at`, so the chat accepts attachments again. If the commit fails, the
+   route logs it, calls `record_fallback(component='other', from_mode='chat_file_commit', to_mode='retry_owner', reason='other', outcome='degraded')`
+   and still answers success, because the messages are gone. The claim stays,
+   and the retry owner resolves it.
+4. **Delete objects and rows.** This step works only on rows that step 3 made
+   pending. It sends one S3 `DeleteObjects` call per 1,000 keys, each naming
+   the attachment key, `video.strip_file_id` and `thumbnail_key`, all under
+   `{uid}/`. A key outside `{uid}/` is not sent, and its row stays pending
+   with an error log, so a corrupt row cannot delete another user's object.
+   A row whose every key came back in `Deleted`, or as `NoSuchKey`, is
+   deleted in a transaction that first checks the row still has
+   `cleanup_pending_at`. A row with a key in `Errors`, or a call that raised,
+   keeps its row and its marker. The step does not raise on a partial S3
+   failure. It logs the count of kept rows.
+
+A row reaches S3 deletion only after a transaction has seen that no session
+links it, and from that commit on no link can add one. A file shared with
+another chat therefore stays with that chat. A link into another chat that
+races the delete either lands before the commit, which then sees the live
+reference and keeps the file, or is refused after it. A link into `S`
+itself either lands before the claim, which then lists the file, or is
+refused by the session stamp.
+
+**Retry owner.** `FileChatTool.retry_pending_cleanup(uid, limit=100)`
+handles two kinds of row for the uid:
+
+- rows with `cleanup_pending_at`, which go through step 4;
+- rows whose `cleanup_claimed_at` is older than
+  `CHAT_FILE_CLAIM_STALE_SECONDS` (600 s, far longer than one delete
+  request). A process that died between steps 1 and 3 leaves these. One
+  transaction per stale entry reads the row and the entry's session `S`. If
+  `S` is still a live reference, the destroy step did not finish, or the
+  explicit branch's commit did not run, so the claim is removed and the file
+  stays attached to `S`. Otherwise the row gets step 3's commit for `S`, and step 4
+  if that made it pending.
+
+It never selects a row that no claim reached, so another session's
+attachments are never touched. Every entry calls it first, best effort: an
+error is logged and the route continues. The next chat clear or session
+delete therefore finishes earlier failures. A file that is uploaded but never
+linked is not listed by any session, so no cleanup reaches it. It stays until
+account deletion, as today. Account deletion removes everything left through
+the `{uid}/` prefix purge above.
 
 Entry points:
 
-- `DELETE /v2/messages` already calls cleanup (`routers/chat.py:346-353`).
-  Its order becomes `retry_pending_cleanup` → `clear_chat` → `cleanup` →
-  `delete_chat_session` for the implicit session. The explicit-session branch
-  keeps the session and runs the same cleanup.
-- `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`)
-  does not call cleanup today, so its rows and objects survive. It becomes
-  `retry_pending_cleanup` → `FileChatTool(uid, session_id).cleanup()` →
-  `delete_chat_session(cascade_messages=True)`. Cleanup must run before the
-  cascade, while the session still lists its `file_ids`.
-- `DELETE /v1/messages` (`routers/chat.py:1683`) takes the same order as the
-  implicit-session `DELETE /v2/messages`. It is mounted with the retained
-  `chat` module, so it must not delete a session without the claim either.
-- Account deletion is covered by the `{uid}/` prefix purge above.
+| Entry | Order after the port |
+| --- | --- |
+| `DELETE /v2/messages`, implicit session (`routers/chat.py:322`) | resolve target → retry → claim → `clear_chat` → `delete_chat_session` → commit → delete objects and rows |
+| `DELETE /v2/messages`, explicit `chat_session_id` | resolve target → retry → claim → `clear_chat` → commit, also removing the ids from `S.file_ids` → delete objects and rows. `S` is kept |
+| `DELETE /v1/messages` (`routers/chat.py:1683`) | as the implicit `DELETE /v2/messages`. It is mounted with the retained `chat` module, so it gets the same claim |
+| `DELETE /v2/chat-sessions/{session_id}` (`routers/chat_sessions.py:172-178`) | retry → claim → `delete_chat_session(cascade_messages=True)` → commit → delete objects and rows. It deletes no files today. The claim runs while `S` still lists its `file_ids` |
+| Account deletion | the `{uid}/` prefix purge |
 
+**Rejected: keep the base order, with file cleanup after `clear_chat`.** A
+claim failure would answer 500 after the messages were already gone.
+**Rejected: block every link to a claimed row.** It adds nothing: the
+commit decides on live references, so a file linked to another chat during
+the delete is kept. Blocking would only drop an attachment from a turn in
+another chat that could safely keep it. Links are refused only into the
+session being deleted, and to a row once it is pending.
 **Rejected: keep the session when cleanup partially fails.** The user asked to
 delete the chat. A kept session stays in `GET /v2/chat-sessions` and the
 history list, and `DELETE /v2/messages` would need a new error the client
 does not handle. **Rejected: a separate cleanup queue table.** The rows
 already hold the keys and the owner, so a second record would duplicate them
-and need its own consistency rule.
+and need its own consistency rule. **Rejected: find references by querying
+`chat_sessions` for `file_ids array_contains`.** A query inside the claim
+and commit transactions would have to lock every session of the uid. With
+`session_refs` the transactions read a few documents by id.
 
 **Rejected: a fresh presigned URL on every projection.** The URL is persisted
 in three places the backend does not rewrite on read: the embedded message
@@ -1934,18 +2146,60 @@ the URL's own expiry is later.
   expiry parameter.
 - Cleanup deletes the attachment, strip and thumbnail objects, then the rows.
   `DELETE /v2/chat-sessions/{id}` runs cleanup.
-- Partial failure and retry, parametrized over both cascade entries
-  (`DELETE /v2/chat-sessions/{id}`, the implicit-session
-  `DELETE /v2/messages` and `DELETE /v1/messages`): session `S` holds files `f1` and `f2`, and the
-  same uid has file `g` in session `T`. A stubbed S3 client returns `f1`'s
-  keys in `Deleted` and `f2`'s thumbnail key in `Errors`. After the route,
-  `S` and its messages are gone, `f1`'s row is gone, and `f2`'s row exists
-  with `cleanup_pending_at` set. `g`'s row and objects are untouched and
-  unmarked. The next cascade call on `T` first retries: the stub now deletes
-  `f2`'s keys, `f2`'s row is gone, and `g` is handled by `T`'s own cleanup.
-- A failed claim write answers 500, and the session, messages, rows and
-  objects all remain. A row whose key is outside `{uid}/` keeps its row and
-  sends no `DeleteObjects` entry for that key.
+- Every delete entry is one parameter of the tests below: implicit
+  `DELETE /v2/messages`, explicit `DELETE /v2/messages?chat_session_id=S`,
+  `DELETE /v1/messages` and `DELETE /v2/chat-sessions/{S}`.
+- Failed claim, per entry: the claim transaction raises `Aborted` after its
+  retries. The route answers 500. Spies on `clear_chat` and
+  `delete_chat_session` were never called. Messages, session, rows (with no
+  `cleanup_claims` entry) and objects all remain.
+- Failed destroy, per entry: `clear_chat` returns an error, or
+  `delete_chat_session` raises. The route answers 500. `cleanup_claims[S]`
+  and `S.cleanup_claimed_at` are gone, the rows still sit in `S.file_ids` and carry `S` in
+  `session_refs`, and no `DeleteObjects` call was made.
+- Shared file, per entry: two turns link file `f`, one into `S` and one into
+  `T`. Deleting `S` leaves `f`'s row and objects, with
+  `session_refs == ['T']`, no claim and no pending marker, and an answer in
+  `T` still reads `f`. The explicit entry also leaves `S` without `f` in its
+  `file_ids`. Deleting `T` afterwards deletes `f`'s objects and row.
+- Link racing cleanup, per entry, with a latch in the test's transaction
+  wrapper that holds one transaction between its reads and its commit:
+  1. The link into `T` commits between the claim and the commit. The commit
+     sees `T` as a live reference, `f` survives with `session_refs == ['T']`,
+     and no `DeleteObjects` names `f`'s keys.
+  2. The link runs after the commit made `f` pending. It returns without
+     `f`, the turn's `message.files` and `T.file_ids` lack `f`, and `f` is
+     deleted.
+  3. The link and the commit both read `f` before either commits. One of
+     them conflicts and retries. Whichever order results, the test asserts
+     the invariant over every recorded S3 call: no key was deleted for a row
+     a live session listed at the time of the call.
+  4. A turn in `S` itself attaches a new file `h` while `S` is deleted. If
+     its link commits before the claim, `h` is in the claim's list and is
+     deleted with `S`. If the claim commits first, the link returns `[]`,
+     `h` is not in `S.file_ids`, and `h`'s row is untouched with
+     `session_refs == []`. A session stamp older than
+     `CHAT_FILE_CLAIM_STALE_SECONDS` does not refuse a link.
+- Commit failure, per entry: the commit transaction raises after the destroy
+  step. The route answers success and `record_fallback` fires. With the
+  clock advanced past `CHAT_FILE_CLAIM_STALE_SECONDS`, the next
+  `retry_pending_cleanup` deletes `f` on the three cascade entries, where
+  `S` is gone. On the explicit entry it removes the claim and leaves `f` in
+  `S`, because `S` still lists it.
+- Concurrent deletes of `S` and `T` sharing `f`: both claims coexist in
+  `cleanup_claims`. Whichever commit runs second makes `f` pending, and the
+  row is deleted once.
+- Partial failure and retry, per cascade entry: session `S` holds files `f1`
+  and `f2`, and the same uid has file `g` in session `T`. A stubbed S3 client
+  returns `f1`'s keys in `Deleted` and `f2`'s thumbnail key in `Errors`.
+  After the route, `S` and its messages are gone, `f1`'s row is gone, and
+  `f2`'s row exists with `cleanup_pending_at` set. `g`'s row and objects are
+  untouched and unmarked. The next cascade call on `T` first retries: the stub
+  now deletes `f2`'s keys, `f2`'s row is gone, and `g` is handled by `T`'s own
+  cleanup.
+- A row whose key is outside `{uid}/` stays pending and sends no
+  `DeleteObjects` entry for that key. A row with `cleanup_pending_at` set
+  refuses a new link.
 - Against the deployed bucket, an anonymous GET of the object's S3 URL returns
   403 and the stable route returns 401.
 - Flutter widget test (`test/pages/chat/`): an API-origin URL gets the

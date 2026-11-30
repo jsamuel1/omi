@@ -461,10 +461,10 @@ is cut and becomes a no-op.
 | --- | --- | --- | --- | --- |
 | `POST /v2/messages?app_id&chat_session_id` (streaming) | `backend/http/api/messages.dart:258` `sendMessageStreamServer`, called from `providers/message_provider.dart:995` | `routers/chat.py:250`, then `utils/chat_turn.py::run_chat_turn` (829), then `utils/retrieval/graph.py::execute_chat_stream` (227) | See the chain below | in |
 | `GET /v2/messages?chat_session_id&offset&limit` | `backend/http/api/chat_sessions.dart:87` `messages`, called from `providers/chat_history_state.dart:80,130,254`. Legacy loader `messages.dart:80` `getMessagesServer`, called from `chat_history_state.dart:270` | `routers/chat.py:371` | `u/messages`, filtered by `chat_session_id` | in |
-| `DELETE /v2/messages?app_id&chat_session_id` | `messages.dart:115` `clearChatServer`, called from `chat_history_state.dart:312` | `routers/chat.py:322` | `u/messages` (batch delete), `u/chat_sessions/{id}`. `FileChatTool.cleanup` (346-353) deletes the session's `u/files` rows and, after the port, their S3 attachment, filmstrip and thumbnail objects. After the port it first retries rows a past cleanup left with `cleanup_pending_at`, claims this session's rows the same way before any S3 delete, and keeps a row whose objects failed to delete, so a later clear retries it after the session is gone (ADR-001, "Private chat thumbnails", Deletion) | in |
+| `DELETE /v2/messages?app_id&chat_session_id` | `messages.dart:115` `clearChatServer`, called from `chat_history_state.dart:312` | `routers/chat.py:322` | `u/messages` (batch delete, `clear_chat` at 342), `u/chat_sessions/{id}`, `u/files`. Today `FileChatTool.cleanup` (346-353) runs after `clear_chat` and deletes every row the session lists, including a file another chat also links. After the port: retry earlier claims, then claim the listed rows (`cleanup_claims[S]`) before `clear_chat`, so a claim failure answers 500 with nothing deleted. Then `clear_chat`, the implicit session delete, and a commit that removes `S` from each row's `session_refs`. Only a row with no live reference left becomes pending (`cleanup_pending_at`), and only pending rows reach S3 `DeleteObjects` on `BUCKET_CHAT_FILES` (attachment, filmstrip, thumbnail) and row deletion. A file still linked by another chat is kept. A row whose objects failed to delete stays pending for the next retry. The explicit-session branch keeps `S` and removes the ids from `S.file_ids` (ADR-001, "Private chat thumbnails", Deletion) | in |
 | `POST /v2/initial-message?app_id` | `messages.dart:322` `getInitialAppMessage`, called from `message_provider.dart:1191` and `pages/chat/page.dart:888` | `routers/chat.py:361`, then `utils/chat.py::initial_message_util` (70) | `u/chat_sessions`, `u/messages`, `users/{uid}` (language). LLM `chat_responses` (`utils/llm/chat.py`) | in |
 | `POST /v2/chat-sessions` | `chat_sessions.dart:70` `create`, called from `chat_history_state.dart:153` | `routers/chat_sessions.py:130` | `u/chat_sessions` | in |
-| `DELETE /v2/chat-sessions/{session_id}` | `chat_sessions.dart:80` `delete`, called from `chat_history_state.dart:110` | `routers/chat_sessions.py:172` | `u/chat_sessions/{id}`, `u/messages` with that session id. Today it leaves the session's `u/files` rows and objects behind. After the port it runs `retry_pending_cleanup`, then `FileChatTool.cleanup` (claim rows, delete objects, keep failed rows with `cleanup_pending_at`) before the cascade, as `DELETE /v2/messages` does (ADR-001, "Private chat thumbnails", Deletion) | in |
+| `DELETE /v2/chat-sessions/{session_id}` | `chat_sessions.dart:80` `delete`, called from `chat_history_state.dart:110` | `routers/chat_sessions.py:172` | `u/chat_sessions/{id}`, `u/messages` with that session id, `u/files`. Today it leaves the session's `u/files` rows and objects behind. After the port: retry earlier claims, claim the listed rows before `delete_chat_session(cascade_messages=True)`, then commit and delete only rows with no live reference left, from S3 `BUCKET_CHAT_FILES` and `u/files`, as `DELETE /v2/messages` does. A file another chat still links is kept (ADR-001, "Private chat thumbnails", Deletion) | in |
 | `POST /v2/chat/generate-title` | `chat_sessions.dart:91` `title`, called from `chat_history_state.dart:172` | `routers/chat_sessions.py:345` | LLM via `get_llm`, writes `u/chat_sessions/{id}` (`title`), `u/llm_usage` | in |
 | `POST /v2/files` | `messages.dart:373`, via `providers/message_provider.dart:575` `uploadFiles` from the chat attachment control | `routers/chat.py:1518` | See the upload chain below | in |
 | `POST /v2/files/video` | `messages.dart:396`, same caller for video attachments | `routers/chat_video.py:57` | See the upload chain below | in |
@@ -524,10 +524,14 @@ with its bearer token. That URL never expires, so the copies stored in
 2. **Quota.** `utils/subscription.py` reads `users/{uid}.subscription`. The
    owner is seeded with `plan=unlimited`. The chat quota does not honour
    `MARKETPLACE_APP_REVIEWERS`.
-3. **Turn setup.** `run_chat_turn` writes the user message to `u/messages`
-   (`chat_db.add_message`), links `u/chat_sessions/{id}`
-   (`chat_db.add_message_to_chat_session`), reads attachments from `u/files`
-   and S3 `BUCKET_CHAT_FILES`, and reads history
+3. **Turn setup.** `run_chat_turn` links attached files to the session
+   (`chat_db.add_files_to_chat_session` today, an `ArrayUnion` on
+   `u/chat_sessions/{id}.file_ids`; after the port the transactional
+   `link_files_to_chat_session`, which also records the session in each
+   `u/files` row's `session_refs` and refuses a row pending deletion),
+   writes the user message to `u/messages` (`chat_db.add_message`), links
+   `u/chat_sessions/{id}` (`chat_db.add_message_to_chat_session`), reads
+   attachments from `u/files` and S3 `BUCKET_CHAT_FILES`, and reads history
    (`chat_db.get_cache_aligned_messages`).
 4. **Agent.** `run_chat_turn` passes `shaped_invocation=True`
    (`utils/chat_turn.py:664`). With `OMI_SHAPED_AGENT_MODE=on`, the runner selected
