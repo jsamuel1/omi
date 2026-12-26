@@ -56,7 +56,7 @@ whether `database/ports/` or `database/cells/` already provides the seam.
 
 | GCP / third-party dependency | AWS replacement (chosen) | Rejected alternative (reason) | Swap seam | Ports/cells |
 | --- | --- | --- | --- | --- |
-| Firestore (document store, transactions, queries, aggregations) | Aurora Serverless v2 PostgreSQL 16, accessed through a Firestore GAPIC-surface adapter over `jsonb` tables | DynamoDB (100-item transaction cap, no interactive read-then-write transactions, 20 GSI cap against 271 indexes, 400 KB items) | `database/_client.py::_build_firestore_client` (line 212) builds `firestore.Client` with an injected `_firestore_api` | No. Ports/cells cover 5 non-MVP domains only |
+| Firestore (document store, transactions, queries, aggregations) | Aurora Serverless v2 PostgreSQL 16, accessed through a Firestore GAPIC-surface adapter over `jsonb` tables | DynamoDB (100-item transaction cap, no interactive read-then-write transactions, an adjustable default quota of 20 GSIs per table against 271 indexes, 400 KB items) | `database/_client.py::_build_firestore_client` (line 212) builds `firestore.Client` with an injected `_firestore_api` | No. Ports/cells cover 5 non-MVP domains only |
 | Firebase Auth (ID token verify) | Cognito access token, verified with PyJWT 2.15.1 `PyJWKClient` against the pool JWKS, with failures raised as provider-neutral types (see "Verification failures") | Cognito ID token (carries no `client_id` claim and is meant for the client, not resource servers) | `utils/other/endpoints.py::verify_token` (143), `_verify_ws_auth` (390), `dependencies.py::get_current_user_id` (64), and the other boundaries under "Every direct auth boundary"; new `utils/other/auth_tokens.py` | No |
 | Firebase Admin user lookup | `cognito-idp:AdminGetUser(Username=sub)` behind a normalizing adapter that returns the Firebase `UserRecord` attribute shape (see "User lookup adapter") | `ListUsers` with a `sub` filter (needs a second permission, returns a list to page and disambiguate) | `database/auth.py::_firebase_get_user` (line 13), plus the raw `auth.get_user` sites listed in "User lookup adapter" | No |
 | Firebase custom-token sign-in (`/v1/auth/*`, Google and Apple) | Cut. Cognito hosted UI with PKCE replaces it | Federating Google and Apple IdPs into the pool now (the pool has COGNITO as its only IdP, and the owner admin-creates users) | `routers/auth.py` stops being called by the client | No |
@@ -93,9 +93,13 @@ The decision rests on how the code uses Firestore, not on the data volume.
   UPDATE` transactions.
 - **Queries and indexes.** 271 composite indexes, `collection_group` queries in
   21 files, and `.count()`/`.sum()` aggregations map to B-tree and expression
-  indexes on `jsonb` plus SQL aggregates. DynamoDB caps a table at 20 GSIs and has
-  no server-side sum. Its `Query` with `Select=COUNT` counts one page at a time
-  and consumes the same read capacity as reading the matching items
+  indexes on `jsonb` plus SQL aggregates. DynamoDB allows 20 GSIs per table by
+  default. AWS Support can raise that quota
+  ([secondary index quotas](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html#limits-secondary-indexes)),
+  but the 271 indexes would still need redesign around DynamoDB key schemas.
+  DynamoDB has no server-side sum. Its `Query` with `Select=COUNT` counts one
+  page at a time and consumes the same read capacity as reading the matching
+  items
   ([Query `Select`](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html#DDB-Query-request-Select)).
 - **Existing SQL.** CellStore and the jobstore already run on Postgres through
   psycopg 3.2.10, so one engine serves all three.
