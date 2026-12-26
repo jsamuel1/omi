@@ -94,7 +94,9 @@ The decision rests on how the code uses Firestore, not on the data volume.
 - **Queries and indexes.** 271 composite indexes, `collection_group` queries in
   21 files, and `.count()`/`.sum()` aggregations map to B-tree and expression
   indexes on `jsonb` plus SQL aggregates. DynamoDB caps a table at 20 GSIs and has
-  no server-side count or sum.
+  no server-side sum. Its `Query` with `Select=COUNT` counts one page at a time
+  and consumes the same read capacity as reading the matching items
+  ([Query `Select`](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Query.html#DDB-Query-request-Select)).
 - **Existing SQL.** CellStore and the jobstore already run on Postgres through
   psycopg 3.2.10, so one engine serves all three.
 - **Cost mechanism.** Aurora Serverless v2 bills ACU-hours plus storage and I/O.
@@ -4556,7 +4558,10 @@ collections, and `key` on `lake_upload_candidates`.
      survivor metric is not counted twice
      (`utils/conversations/smart_merge_audit.py:38-47`). When
      `retired_donor_ids` is `None` (every non-merge caller), the helper
-     behaves exactly as upstream. That includes 8d.1's final transaction, which
+     selects donors exactly as upstream does, from `sync_merged_from`
+     alone. Only that selection matches upstream: a donor failure still
+     raises, with or without `cascade` ("Donor branch"). The source's
+     `delete_conversation` includes 8d.1's final transaction, which
      erases the source's stale overlay and keeps the journal entries the
      merge moved to the new conversation. It does not call steps 7 or 8c.
 
